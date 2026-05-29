@@ -1,48 +1,18 @@
 import type { ProductSubscription } from 'expo-iap';
+import { extractFreeTrial, formatPeriod } from './introOffer';
 
+/**
+ * Return the introductory free-trial duration as a `"{count}-{unit}"` token
+ * (e.g. `"3-day"`, `"1-week"`, `"1-year"`), or null when the product has no
+ * free trial. Unit is always one of `day | week | month | year`.
+ *
+ * Detection spans every field shape used across expo-iap v3 and v4 (flat
+ * `introductoryPrice*IOS`, `subscriptionInfoIOS.introductoryOffer`,
+ * `subscriptionOffers`, `discountsIOS`, and Android pricing phases) — see
+ * {@link extractFreeTrial}. For field-level diagnostics use `describeIntroOffer`.
+ */
 export function getTrialText(
   product: ProductSubscription | null
 ): string | null {
-  if (!product) return null;
-
-  if ('introductoryPricePaymentModeIOS' in product) {
-    if (product.introductoryPricePaymentModeIOS === 'free-trial') {
-      const period = product.introductoryPriceSubscriptionPeriodIOS;
-      const count = product.introductoryPriceNumberOfPeriodsIOS;
-
-      if (period && count) {
-        return `${parseInt(count, 10)}-${period}`;
-      }
-    }
-  }
-
-  if (
-    'subscriptionOfferDetailsAndroid' in product &&
-    Array.isArray(product.subscriptionOfferDetailsAndroid)
-  ) {
-    for (const offer of product.subscriptionOfferDetailsAndroid) {
-      const phases = offer.pricingPhases?.pricingPhaseList;
-      if (phases) {
-        for (const phase of phases) {
-          if (phase.priceAmountMicros === '0' && phase.billingPeriod) {
-            const match = phase.billingPeriod.match(/^P(\d+)([DWMY])$/);
-            if (match) {
-              const unitMap: Record<string, string> = {
-                D: 'day',
-                W: 'week',
-                M: 'month',
-                Y: 'year',
-              };
-              const unit = unitMap[match[2]];
-              if (unit) {
-                return `${parseInt(match[1], 10)}-${unit}`;
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  return null;
+  return formatPeriod(extractFreeTrial(product));
 }

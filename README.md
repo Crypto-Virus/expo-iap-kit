@@ -93,6 +93,8 @@ import {
   formatWeeklyPrice,
   calculateDiscountPercent,
   getTrialText,
+  extractFreeTrial,
+  describeIntroOffer,
   isExpoGo,
 } from 'expo-iap-kit';
 
@@ -108,11 +110,73 @@ calculateDiscountPercent(5.99 * 52, 49.99); // 84
 // Get trial period text from product
 getTrialText(product); // "7-day" or null
 
+// Or get the structured period, in the unit the store reports (no unit collapsing)
+extractFreeTrial(product); // { count: 7, unit: 'day' } | null
+
 // Check if running in Expo Go (IAP unavailable)
 if (isExpoGo) {
   // Show message that purchases require dev build
 }
 ```
+
+### Trial detection across expo-iap v3 and v4
+
+A StoreKit subscription's introductory offer surfaces in **up to five different
+field shapes** depending on the expo-iap / openiap version and on StoreKit's own
+behavior. `getTrialText` / `extractFreeTrial` probe all of them in priority order
+and return the first match, in the unit the store reports it:
+
+1. Flat `introductoryPrice*IOS` fields (classic; populated on v3 and often v4)
+2. `subscriptionInfoIOS.introductoryOffer` (v4, deprecated)
+3. `subscriptionOffers[]` (v4 standardized, cross-platform)
+4. `discountsIOS[]` (ISO-8601 period; the **only** field populated when
+   StoreKit returns `Product.SubscriptionInfo.introductoryOffer == nil` — a real,
+   intermittent StoreKit bug where the offer still shows in the purchase sheet)
+5. Android `subscriptionOfferDetailsAndroid` zero-priced pricing phase
+
+Reading only the flat fields (the historical behavior) silently misses case 4,
+so the paywall shows the regular CTA even though the purchase sheet offers a free
+trial. Probing every shape is strictly more robust — it never returns *less* than
+the single-source read, so it is safe across all supported expo-iap versions.
+
+### Debugging a wrong paywall CTA
+
+When the trial copy is missing or wrong, log `describeIntroOffer` **on-device**
+(values differ between Expo Go, simulator, sandbox, and production):
+
+```tsx
+console.log(JSON.stringify(describeIntroOffer(yearlyProduct), null, 2));
+```
+
+It reports which field shape (if any) carried the trial, a per-source breakdown,
+and the raw StoreKit inputs:
+
+```jsonc
+{
+  "resolved": "3-day",
+  "source": "discountsIOS",        // <- trial recovered from the JSON fallback
+  "sources": {
+    "flat": null,                  // StoreKit returned introductoryOffer = nil
+    "subscriptionInfoIOS": null,
+    "subscriptionOffers": null,
+    "discountsIOS": { "count": 3, "unit": "day" },
+    "android": null
+  },
+  "raw": {
+    "introductoryPricePaymentModeIOS": "free-trial",
+    "introductoryPriceSubscriptionPeriodIOS": null,
+    "introductoryPriceNumberOfPeriodsIOS": null,
+    "hasSubscriptionInfoIOS": true,
+    "subscriptionGroupId": "21500001",
+    "subscriptionOffersCount": 0,
+    "discountsIOSCount": 1
+  }
+}
+```
+
+If `resolved` is null **and** every `sources` entry is null **and** the raw
+fields are empty, the offer data isn't in the product at all — that's a native /
+StoreKit issue (or an ineligible test account), not something JS can recover.
 
 ## API
 

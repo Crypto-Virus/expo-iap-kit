@@ -1,6 +1,7 @@
 import { useEffect, useCallback, useRef } from 'react';
 import { Platform } from 'react-native';
 import { isExpoGo } from '../utils/isExpoGo';
+import { getSubscriptionGroupId } from '../utils/introOffer';
 import { useSubscription } from '../store/useSubscription';
 import type { IAPKitConfig } from '../types';
 
@@ -26,6 +27,15 @@ export interface UseIAPSetupReturn {
   requestPurchase: ((options: any) => Promise<any>) | null;
   finishTransaction: (purchase: any) => Promise<void>;
   isSubscribed: boolean;
+}
+
+/** Return the first non-empty subscription group id across the fetched products, or null. */
+function resolveSubscriptionGroupId(products: any[]): string | null {
+  for (const product of products) {
+    const groupId = getSubscriptionGroupId(product);
+    if (groupId) return groupId;
+  }
+  return null;
 }
 
 export function useIAPSetup(config: UseIAPSetupConfig): UseIAPSetupReturn {
@@ -221,10 +231,15 @@ export function useIAPSetup(config: UseIAPSetupConfig): UseIAPSetupReturn {
     if (subscriptions && subscriptions.length > 0) {
       setProducts(subscriptions);
 
-      // Check intro offer eligibility (iOS only)
-      const firstProduct = subscriptions[0];
-      const groupId = firstProduct?.subscriptionInfoIOS?.subscriptionGroupId;
-      if (groupId && Platform.OS === 'ios' && isEligibleForIntroOfferIOS) {
+      // Check intro offer eligibility (iOS only). The subscription group id can
+      // live on the deprecated `subscriptionInfoIOS.subscriptionGroupId` or, in
+      // newer openiap, the top-level `subscriptionGroupIdIOS`. Scan every product
+      // (not just the first) so a single product missing the field doesn't sink
+      // eligibility — without a group id we can't verify, so we fall back to
+      // not-eligible rather than over-promising a trial.
+      const groupId =
+        Platform.OS === 'ios' ? resolveSubscriptionGroupId(subscriptions) : null;
+      if (groupId && isEligibleForIntroOfferIOS) {
         isEligibleForIntroOfferIOS(groupId)
           .then((eligible: boolean) => setEligibleForIntro(eligible))
           .catch(() => setEligibleForIntro(false));

@@ -17,6 +17,16 @@ export {
   extractPrice,
 } from './utils/pricing';
 export { getTrialText } from './utils/getTrialText';
+export {
+  extractFreeTrial,
+  describeIntroOffer,
+  parseIso8601Period,
+  formatPeriod,
+  type IntroPeriod,
+  type TrialUnit,
+  type IntroOfferSource,
+  type IntroOfferDiagnostics,
+} from './utils/introOffer';
 export { isExpoGo } from './utils/isExpoGo';
 
 // Types
