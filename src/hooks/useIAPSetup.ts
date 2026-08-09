@@ -1,23 +1,50 @@
-import { useEffect, useCallback, useRef } from 'react';
-import { Platform } from 'react-native';
-import { isExpoGo } from '../utils/isExpoGo';
-import { getSubscriptionGroupId } from '../utils/introOffer';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { loadExpoIapPort } from '../adapters/expoIapModule';
+import { rnPlatform } from '../adapters/reactNativePlatform';
+import { createIapCore, type IapCore } from '../core/createIapCore';
+import {
+  nullIapPort,
+  type ClockPort,
+  type IapPort,
+  type LoggerPort,
+  type StoragePort,
+} from '../core/ports';
+import type { PurchaseOutcome, RawProduct } from '../core/types';
 import { useSubscription } from '../store/useSubscription';
-import type { IAPKitConfig } from '../types';
-
-// Only import expo-iap when not in Expo Go to avoid native module errors
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const expoIap = isExpoGo ? null : require('expo-iap');
+import { isExpoGo } from '../utils/isExpoGo';
 
 export interface UseIAPSetupConfig {
   productIds: string[];
+  /** Leave the transaction unacknowledged until `finishTransaction` is called. */
   deferFinish?: boolean;
-  onPurchaseSuccess?: (purchase: any, finishTransaction: (purchase: any) => Promise<void>) => void | Promise<void>;
+  /** Off means no store is touched at all — no module load, no connection. */
+  enabled?: boolean;
+  productType?: 'subs' | 'in-app';
+  isConsumable?: boolean;
+  /** Shipped prices used when the store cannot answer. Not merged into
+   *  `products` unless `mergeFallbacks` is set. */
+  fallbackProducts?: RawProduct[];
+  mergeFallbacks?: boolean;
+  /** Injection seams — supply fakes to drive this hook without a native module. */
+  iapPort?: IapPort;
+  clock?: ClockPort;
+  logger?: LoggerPort;
+  storage?: StoragePort;
+  storageKey?: string;
+  onPurchaseSuccess?: (
+    purchase: any,
+    finishTransaction: (purchase: any) => Promise<void>
+  ) => void | Promise<void>;
   onPurchaseError?: (error: { code?: string; message?: string }) => void;
+  /** Ask to Buy awaiting approval, or a deferred Play payment. Not a failure. */
+  onPurchasePending?: (info: { code?: string }) => void;
   onRestoreSuccess?: (purchases: any[]) => void;
-  onRestoreError?: () => void;
+  /** The store could not answer. Never report this as "no purchase found". */
+  onRestoreError?: (error?: { code?: string; message?: string }) => void;
   onNoSubscriptionFound?: () => void;
   onSubscriptionExpired?: () => void;
+  onStoreUnavailable?: (error: { code?: string; message?: string }) => void;
+  onProductsError?: (error: { code?: string; message?: string }) => void;
 }
 
 export interface UseIAPSetupReturn {
@@ -29,327 +56,239 @@ export interface UseIAPSetupReturn {
   isSubscribed: boolean;
 }
 
-/** Return the first non-empty subscription group id across the fetched products, or null. */
-function resolveSubscriptionGroupId(products: any[]): string | null {
-  for (const product of products) {
-    const groupId = getSubscriptionGroupId(product);
-    if (groupId) return groupId;
-  }
-  return null;
-}
-
+/**
+ * Bind the headless core to the zustand store and the legacy callback surface.
+ *
+ * Every hook here runs unconditionally. Expo Go and `enabled: false` swap in
+ * `nullIapPort` instead of returning early, because a conditional early return
+ * ahead of `useRef`/`useState` changes the hook order between renders.
+ */
 export function useIAPSetup(config: UseIAPSetupConfig): UseIAPSetupReturn {
   const {
     productIds,
-    deferFinish = false,
-    onPurchaseSuccess,
-    onPurchaseError,
-    onRestoreSuccess,
-    onRestoreError,
-    onNoSubscriptionFound,
-    onSubscriptionExpired,
+    enabled = true,
+    iapPort,
   } = config;
 
   const {
-    setSubscribed,
+    setEntitlement,
     setLoading,
-    setProducts,
+    setProductsResult,
+    setStoreUnavailable,
     setCurrentPurchase,
     setEligibleForIntro,
+    products,
     isSubscribed,
   } = useSubscription();
 
-  // In Expo Go, return stub implementation
-  if (isExpoGo) {
-    return {
-      connected: false,
-      products: [],
-      restorePurchases: async () => {
-        // App can handle this via onRestoreError or show their own alert
-        onRestoreError?.();
-      },
-      requestPurchase: null,
-      finishTransaction: async () => {},
-      isSubscribed,
-    };
-  }
-
-  // Regular implementation for development/production builds
-  const { useIAP, ErrorCode, isEligibleForIntroOfferIOS } = expoIap;
-
-  // Ref to store finishTransaction since it's not available when defining callbacks
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  const finishTransactionRef = useRef<((purchase: any) => Promise<void>) | null>(null);
-
-  // Track processed transactions to avoid reprocessing replayed StoreKit events
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  const processedTransactionsRef = useRef<Set<string>>(new Set());
-
-  const handlePurchaseSuccess = useCallback(
-    async (purchase: any) => {
-      const txId = purchase?.transactionId || purchase?.id;
-
-      if (txId && processedTransactionsRef.current.has(txId)) return;
-      if (txId) processedTransactionsRef.current.add(txId);
-
-      const finishTx = async (p: any) => {
-        if (!finishTransactionRef.current) return;
-        // Skip invalid transaction IDs (e.g., "0" from expired sandbox transactions)
-        if (!p.transactionId || p.transactionId === '0') return;
-        try {
-          await finishTransactionRef.current({ purchase: p, isConsumable: false });
-        } catch (err) {
-          console.error('Failed to finish transaction:', err);
-        }
-      };
-
-      // Validate expiration before trusting the purchase
-      let isActive = false;
-      let expiresAt: number | null = null;
-
-      if (Platform.OS === 'ios') {
-        if (purchase.expirationDateIOS) {
-          isActive = purchase.expirationDateIOS > Date.now();
-          expiresAt = purchase.expirationDateIOS;
-        } else {
-          await finishTx(purchase);
-          setLoading(false);
-          onPurchaseError?.({ code: 'expired-transaction', message: 'Purchase has no expiration date' });
-          return;
-        }
-      } else if (Platform.OS === 'android') {
-        isActive = purchase.autoRenewingAndroid === true;
-      }
-
-      if (!isActive) {
-        await finishTx(purchase);
-        setLoading(false);
-        onPurchaseError?.({ code: 'expired-transaction', message: 'Purchase is expired' });
-        return;
-      }
-
-      setCurrentPurchase(purchase);
-      setSubscribed(true, expiresAt);
-      if (!deferFinish) {
-        await finishTx(purchase);
-      }
-      setLoading(false);
-
-      // Call app-specific success handler
-      onPurchaseSuccess?.(purchase, exposedFinishTransaction);
-    },
-    [setCurrentPurchase, setSubscribed, setLoading, onPurchaseSuccess, onPurchaseError, deferFinish]
-  );
-
-  const handlePurchaseError = useCallback(
-    (error: { code?: string; message?: string }) => {
-      setLoading(false);
-
-      if (error.code === ErrorCode.UserCancelled || error.code === 'user-cancelled') {
-        onPurchaseError?.({ code: 'user-cancelled', message: error.message });
-        return;
-      }
-
-      // Call app-specific error handler
-      onPurchaseError?.(error);
-    },
-    [setLoading, ErrorCode, onPurchaseError]
-  );
-
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  const {
-    connected,
-    subscriptions,
-    availablePurchases,
-    activeSubscriptions,
-    fetchProducts,
-    restorePurchases: iapRestorePurchases,
-    getAvailablePurchases,
-    getActiveSubscriptions,
-    finishTransaction,
-    requestPurchase,
-  } = useIAP({
-    onPurchaseSuccess: handlePurchaseSuccess,
-    onPurchaseError: handlePurchaseError,
+  // Latest callbacks without re-running the setup effect. Seeded at mount so the
+  // first effect pass already sees the caller's handlers.
+  const configRef = useRef(config);
+  useEffect(() => {
+    configRef.current = config;
   });
 
-  // Assign synchronously so the ref is available before any replayed StoreKit events fire
-  finishTransactionRef.current = finishTransaction;
+  const idsKey = productIds.join('\u0000');
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const ids = useMemo(() => productIds, [idsKey]);
 
-  // Exposed finishTransaction for deferred finishing — errors propagate to the caller
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  const exposedFinishTransaction = useCallback(
-    async (purchase: any) => {
-      if (!finishTransactionRef.current) return;
-      if (!purchase.transactionId || purchase.transactionId === '0') return;
-      await finishTransactionRef.current({ purchase, isConsumable: false });
+  const [core, setCore] = useState<IapCore | null>(null);
+  const [port, setPort] = useState<IapPort | null>(null);
+  const [connected, setConnected] = useState(false);
+
+  /*
+   * Only the identity of the store, the product list, and the enabled flag may
+   * rebuild the core. Everything else is read from `configRef` at construction:
+   * an inline `fallbackProducts={[...]}` prop would otherwise tear down and
+   * rebind the store listeners on every parent render.
+   */
+  useEffect(() => {
+    let disposed = false;
+    let built: IapCore | null = null;
+
+    void (async () => {
+      let resolved: IapPort;
+      if (!enabled || isExpoGo) {
+        resolved = nullIapPort;
+      } else if (iapPort) {
+        resolved = iapPort;
+      } else {
+        try {
+          resolved = await loadExpoIapPort();
+        } catch {
+          resolved = nullIapPort;
+        }
+      }
+      if (disposed) return;
+
+      const current = configRef.current;
+      built = createIapCore({
+        iap: resolved,
+        platform: rnPlatform,
+        productIds: ids,
+        productType: current.productType ?? 'subs',
+        isConsumable: current.isConsumable ?? false,
+        deferFinish: current.deferFinish ?? false,
+        mergeFallbacks: current.mergeFallbacks ?? false,
+        fallbackProducts: current.fallbackProducts ?? [],
+        clock: current.clock,
+        logger: current.logger,
+        storage: current.storage,
+        storageKey: current.storageKey,
+      });
+      setPort(resolved);
+      setCore(built);
+    })();
+
+    return () => {
+      disposed = true;
+      void built?.dispose();
+    };
+  }, [ids, enabled, iapPort]);
+
+  const handleOutcome = useCallback(
+    (outcome: PurchaseOutcome, finish: (purchase: any) => Promise<void>) => {
+      const handlers = configRef.current;
+      switch (outcome.status) {
+        case 'purchased':
+          setCurrentPurchase(outcome.purchase as never);
+          setLoading(false);
+          void handlers.onPurchaseSuccess?.(outcome.purchase, finish);
+          return;
+        case 'cancelled':
+          setLoading(false);
+          handlers.onPurchaseError?.({ code: 'user-cancelled' });
+          return;
+        case 'pending':
+          setLoading(false);
+          handlers.onPurchasePending?.({ code: outcome.code });
+          return;
+        case 'already-owned':
+          setLoading(false);
+          return;
+        case 'failed':
+          setLoading(false);
+          handlers.onPurchaseError?.({
+            code: outcome.code,
+            message: outcome.message,
+          });
+      }
     },
-    []
+    [setCurrentPurchase, setLoading]
   );
 
-  // Fetch subscription products when connected
-  // eslint-disable-next-line react-hooks/rules-of-hooks
+  const finishTransaction = useCallback(
+    async (purchase: any) => {
+      if (!core) return;
+      await core.finish(purchase);
+    },
+    [core]
+  );
+
   useEffect(() => {
-    if (connected && productIds.length > 0) {
+    if (!core) return;
+    let cancelled = false;
+
+    const offEntitlement = core.subscribe((entitlement) => {
+      setEntitlement(entitlement);
+    });
+    const offPurchase = core.onPurchaseEvent((outcome) => {
+      handleOutcome(outcome, finishTransaction);
+    });
+
+    void (async () => {
       setLoading(true);
-      fetchProducts({
-        skus: productIds,
-        type: 'subs',
-      })
-        .catch((err: any) => {
-          console.error('Failed to get subscriptions:', err);
-        })
-        .finally(() => {
-          setLoading(false);
-        });
-    }
-  }, [connected, fetchProducts, setLoading, productIds]);
+      await core.hydrate();
+      const answer = await core.connect();
+      if (cancelled) return;
 
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  useEffect(() => {
-    if (connected && getActiveSubscriptions && productIds.length > 0) {
-      getActiveSubscriptions(productIds).catch(() => {});
-    }
-  }, [connected, getActiveSubscriptions, productIds]);
-
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  useEffect(() => {
-    if (activeSubscriptions === undefined) return;
-
-    if (activeSubscriptions && activeSubscriptions.length > 0) {
-      const sub = activeSubscriptions[0];
-      const expiresAt = Platform.OS === 'ios' ? sub.expirationDateIOS : null;
-      setSubscribed(true, expiresAt);
-    } else if (Array.isArray(activeSubscriptions) && activeSubscriptions.length === 0) {
-      setSubscribed(false, null);
-    }
-  }, [activeSubscriptions, setSubscribed]);
-
-  // Store the products when available and check intro offer eligibility
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  useEffect(() => {
-    if (subscriptions && subscriptions.length > 0) {
-      setProducts(subscriptions);
-
-      // Check intro offer eligibility (iOS only). The subscription group id can
-      // live on the deprecated `subscriptionInfoIOS.subscriptionGroupId` or, in
-      // newer openiap, the top-level `subscriptionGroupIdIOS`. Scan every product
-      // (not just the first) so a single product missing the field doesn't sink
-      // eligibility — without a group id we can't verify, so we fall back to
-      // not-eligible rather than over-promising a trial.
-      const groupId =
-        Platform.OS === 'ios' ? resolveSubscriptionGroupId(subscriptions) : null;
-      if (groupId && isEligibleForIntroOfferIOS) {
-        isEligibleForIntroOfferIOS(groupId)
-          .then((eligible: boolean) => setEligibleForIntro(eligible))
-          .catch(() => setEligibleForIntro(false));
-      } else {
-        setEligibleForIntro(false);
-      }
-    }
-  }, [subscriptions, setProducts, setEligibleForIntro]);
-
-  // Track if we're waiting for restore result
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  const isRestoringRef = useRef(false);
-
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  useEffect(() => {
-    if (!isRestoringRef.current) return;
-
-    if (activeSubscriptions && activeSubscriptions.length > 0) {
-      const sub = activeSubscriptions[0];
-      const expiresAt = Platform.OS === 'ios' ? sub.expirationDateIOS : null;
-      setSubscribed(true, expiresAt);
-      onRestoreSuccess?.(activeSubscriptions);
-      isRestoringRef.current = false;
-      setLoading(false);
-      return;
-    }
-
-    if (availablePurchases && availablePurchases.length > 0) {
-      const subscription = availablePurchases.find((p: any) =>
-        productIds.includes(p.productId)
-      );
-
-      if (subscription) {
-        const isActive =
-          Platform.OS === 'ios'
-            ? subscription.expirationDateIOS > Date.now()
-            : subscription.autoRenewingAndroid === true;
-
-        if (isActive) {
-          setSubscribed(true, subscription.expirationDateIOS);
-          onRestoreSuccess?.([subscription]);
-        } else {
-          setSubscribed(false);
-          onSubscriptionExpired?.();
-        }
-        isRestoringRef.current = false;
+      setConnected(answer.ok);
+      setStoreUnavailable(!answer.ok);
+      if (!answer.ok) {
+        // Still publish the shipped prices: a paywall with fallback copy
+        // converts, a blank one never does. `getProducts` cannot reject and
+        // reports `source: 'fallback'` while the store is out.
+        const offline = await core.getProducts();
+        if (cancelled) return;
+        setProductsResult(offline);
         setLoading(false);
+        configRef.current.onStoreUnavailable?.({
+          code: answer.code,
+          message: answer.message,
+        });
         return;
       }
-    }
 
-    if (activeSubscriptions !== undefined || availablePurchases !== undefined) {
-      setSubscribed(false);
-      onNoSubscriptionFound?.();
-      isRestoringRef.current = false;
+      const result = await core.getProducts();
+      if (cancelled) return;
+      setProductsResult(result);
+      if (result.error) configRef.current.onProductsError?.(result.error);
+
+      await core.refreshEntitlement();
+      if (cancelled) return;
+
+      const eligible = await core.checkIntroEligibility();
+      if (cancelled) return;
+      // `null` means undetermined. Writing `false` here promises no trial to a
+      // user who is entitled to one.
+      setEligibleForIntro(eligible);
       setLoading(false);
-    }
+    })();
+
+    return () => {
+      cancelled = true;
+      offEntitlement();
+      offPurchase();
+    };
   }, [
-    availablePurchases,
-    activeSubscriptions,
-    setSubscribed,
+    core,
+    handleOutcome,
+    finishTransaction,
+    setEntitlement,
     setLoading,
-    productIds,
-    onRestoreSuccess,
-    onSubscriptionExpired,
-    onNoSubscriptionFound,
+    setProductsResult,
+    setStoreUnavailable,
+    setEligibleForIntro,
   ]);
 
-  // eslint-disable-next-line react-hooks/rules-of-hooks
   const restorePurchases = useCallback(async () => {
-    if (!connected) {
-      onRestoreError?.();
+    const handlers = configRef.current;
+    if (!core) {
+      handlers.onRestoreError?.();
       return;
     }
+    const wasSubscribed = useSubscription.getState().isSubscribed;
+    setLoading(true);
+    const outcome = await core.restore();
+    setLoading(false);
 
-    if (!iapRestorePurchases || !getAvailablePurchases || !getActiveSubscriptions) {
-      onRestoreError?.();
+    if (outcome.status === 'restored') {
+      handlers.onRestoreSuccess?.(outcome.purchases);
       return;
     }
-
-    try {
-      setLoading(true);
-      isRestoringRef.current = true;
-
-      await Promise.all([
-        iapRestorePurchases(),
-        getAvailablePurchases(),
-        getActiveSubscriptions(productIds),
-      ]);
-    } catch (err) {
-      onRestoreError?.();
-      isRestoringRef.current = false;
-      setLoading(false);
+    if (outcome.status === 'store-unavailable') {
+      setStoreUnavailable(true);
+      handlers.onRestoreError?.({ code: outcome.code, message: outcome.message });
+      return;
     }
-  }, [
-    connected,
-    iapRestorePurchases,
-    getAvailablePurchases,
-    getActiveSubscriptions,
-    setLoading,
-    productIds,
-    onRestoreError,
-  ]);
+    // The store answered and there is nothing to restore. Only a user who was
+    // subscribed a moment ago has actually lapsed.
+    if (wasSubscribed) handlers.onSubscriptionExpired?.();
+    else handlers.onNoSubscriptionFound?.();
+  }, [core, setLoading, setStoreUnavailable]);
+
+  /** Raw pass-through: callers drive expo-iap's own request shape. */
+  const requestPurchase = useMemo(() => {
+    if (!port || port === nullIapPort) return null;
+    return (options: any) => port.requestPurchase(options) as Promise<any>;
+  }, [port]);
 
   return {
     connected,
-    products: subscriptions || [],
+    products,
     restorePurchases,
     requestPurchase,
-    finishTransaction: exposedFinishTransaction,
+    finishTransaction,
     isSubscribed,
   };
 }

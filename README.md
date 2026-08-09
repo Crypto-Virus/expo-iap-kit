@@ -1,6 +1,16 @@
 # expo-iap-kit
 
-Plug-and-play IAP subscriptions for Expo apps. iOS focused.
+Device-gated IAP subscriptions for Expo apps. Two entry points:
+
+- **`expo-iap-kit/headless`** — the purchase core. No React, no zustand, no
+  storage, no runtime `expo-iap` import. Everything impure is injected, so the
+  whole purchase/restore/entitlement state machine unit-tests in plain `bun test`
+  with no native module. Use this when you own your own state layer.
+- **`expo-iap-kit`** — the headless core plus a React provider, a zustand store,
+  and AsyncStorage persistence. Use this to get a paywall working in an afternoon.
+
+Entitlement is per **device**: the store is the only source of truth, and there is
+no user account or server receipt validation. See [Scope](#scope).
 
 ## Installation
 
@@ -13,6 +23,10 @@ npm install github:Crypto-Virus/expo-iap-kit
 ```bash
 npx expo install expo-iap zustand @react-native-async-storage/async-storage
 ```
+
+`zustand`, `@react-native-async-storage/async-storage`, `expo-constants`, `react`
+and `react-native` are all **optional** peers — the `headless` entry point needs
+none of them.
 
 ## Usage
 
@@ -65,9 +79,10 @@ function PaywallScreen() {
 
   const handlePurchase = async (sku: string) => {
     if (!requestPurchase) return;
+    // `apple` / `google` are the canonical keys; `ios` / `android` are deprecated aliases.
     await requestPurchase({
       type: 'subs',
-      request: { ios: { sku } },
+      request: { apple: { sku } },
     });
   };
 
@@ -178,44 +193,140 @@ If `resolved` is null **and** every `sources` entry is null **and** the raw
 fields are empty, the offer data isn't in the product at all — that's a native /
 StoreKit issue (or an ineligible test account), not something JS can recover.
 
+## Headless core
+
+```ts
+import {
+  createIapCore,
+  createExpoIapPort,
+} from 'expo-iap-kit/headless';
+
+const core = createIapCore({
+  iap: createExpoIapPort(await import('expo-iap')),
+  platform: { os: 'ios' },
+  productIds: ['my_yearly_sub'],
+  fallbackProducts: SHIPPED_PRICES,   // rendered when the store cannot answer
+  storage: myStoragePort,             // omit to keep the core in memory
+});
+
+await core.connect();
+const outcome = await core.purchase('my_yearly_sub');
+// 'purchased' | 'cancelled' | 'pending' | 'already-owned' | 'failed'
+```
+
+Three behaviors are the reason this layer exists:
+
+1. **Outcomes are distinguished.** A dismissed sheet, an Ask to Buy awaiting a
+   parent, a real decline and "nothing was ever bought" are four different
+   results, because they need four different responses. Alerting on a pending
+   purchase produces duplicate requests; alerting on a cancellation is noise.
+2. **An unreachable store never revokes access.** Every store call resolves to a
+   `StoreAnswer`, and `applyStoreAnswer` returns the *previous object identity*
+   when the answer is `{ok:false}` — so an offline subscriber keeps their
+   entitlement and nothing is written to disk. Only an authoritative empty answer
+   downgrades.
+3. **Products always have prices.** A failed fetch returns `source: 'fallback'`
+   with your shipped table rather than throwing. A paywall with stale prices
+   converts; a blank one does not.
+
+Test it with no native module:
+
+```ts
+import { createFakeIapPort, createFakeClock, iosPlatform } from 'expo-iap-kit/testing';
+```
+
+### Core API
+
+| Method | Returns | Notes |
+|---|---|---|
+| `connect()` | `StoreAnswer<true>` | Idempotent; binds listeners once. A failure stays retryable. |
+| `hydrate()` | `Entitlement` | Reads persisted state. Never overrides a live store answer. |
+| `refreshEntitlement()` | `Entitlement` | Unchanged when the store cannot answer. |
+| `getEntitlement()` | `Entitlement` | Synchronous snapshot. |
+| `lastStoreError()` | `{code?, message?} \| null` | Why the last call could not be answered. |
+| `subscribe(fn)` | `Unsubscribe` | Entitlement changes, including store-pushed ones. |
+| `getProducts()` | `ProductsResult` | Never rejects. |
+| `purchase(id)` | `PurchaseOutcome` | Acknowledges on success unless `deferFinish`. |
+| `restore()` | `RestoreOutcome` | Decided once from every query, not from the first to answer. |
+| `finish(purchase)` | `void` | Acknowledge exactly once; a failed finish stays retryable. |
+| `checkIntroEligibility()` | `boolean \| null` | `null` means undetermined, never "not eligible". |
+| `onPurchaseEvent(fn)` | `Unsubscribe` | Ask to Buy approvals and launch replays. |
+| `dispose()` | `void` | Removes listeners and closes the connection. |
+
 ## API
 
 ### IAPKitProvider Props
 
+Everything in `UseIAPSetupConfig`, plus `children`.
+
 | Prop | Type | Description |
 |------|------|-------------|
-| `productIds` | `string[]` | Array of subscription product IDs |
-| `onPurchaseSuccess` | `(purchase) => void` | Called after successful purchase |
-| `onPurchaseError` | `(error) => void` | Called on purchase error (not cancellation) |
-| `onRestoreSuccess` | `() => void` | Called after successful restore |
-| `onRestoreError` | `() => void` | Called on restore error |
-| `onNoSubscriptionFound` | `() => void` | Called when restore finds no subscription |
-| `onSubscriptionExpired` | `() => void` | Called when restored subscription is expired |
+| `productIds` | `string[]` | Subscription product IDs |
+| `enabled` | `boolean` | Default `true`. `false` touches no store at all. |
+| `deferFinish` | `boolean` | Default `false`. Hand acknowledgement to your callback. |
+| `productType` | `'subs' \| 'in-app'` | Default `'subs'` |
+| `isConsumable` | `boolean` | Default `false` |
+| `fallbackProducts` | `RawProduct[]` | Prices to show when the store cannot answer |
+| `mergeFallbacks` | `boolean` | Default `false`; keeps `products` store-truth |
+| `iapPort` / `clock` / `logger` / `storage` | ports | Injection seams for tests |
+| `onPurchaseSuccess` | `(purchase, finishTransaction) => void` | After a settled purchase |
+| `onPurchaseError` | `(error) => void` | Real failures, plus `code: 'user-cancelled'` |
+| `onPurchasePending` | `({code}) => void` | Ask to Buy / deferred payment. Not a failure. |
+| `onRestoreSuccess` | `(purchases) => void` | Restore found an entitlement |
+| `onRestoreError` | `(error?) => void` | The store could not answer |
+| `onNoSubscriptionFound` | `() => void` | The store answered; nothing to restore |
+| `onSubscriptionExpired` | `() => void` | Nothing to restore, and the user was subscribed |
+| `onStoreUnavailable` | `(error) => void` | Connection failed |
+| `onProductsError` | `(error) => void` | Product fetch fell back |
 
 ### useSubscription Store
 
 | Property | Type | Description |
 |----------|------|-------------|
-| `isSubscribed` | `boolean` | Whether user has active subscription |
-| `products` | `ProductSubscription[]` | Fetched product details |
+| `isSubscribed` | `boolean` | Whether the device has an active subscription |
+| `entitlement` | `Entitlement` | Full record: status, productId, expiresAt, willRenew, source |
+| `products` | `ProductSubscription[]` | Raw store rows; keeps the last answer on a failed refetch |
+| `fallbackProducts` | `ProductSubscription[]` | Your shipped table, never merged into `products` |
+| `productsSource` | `'store' \| 'fallback' \| 'none'` | Whether `products` came from the store |
+| `storeUnavailable` | `boolean` | The last store call could not be answered |
 | `loading` | `boolean` | Loading state |
-| `isEligibleForIntro` | `boolean \| null` | Intro offer eligibility (iOS) |
+| `isEligibleForIntro` | `boolean \| null` | Intro offer eligibility (iOS); `null` is undetermined |
 | `expiresAt` | `number \| null` | Subscription expiration timestamp |
+
+Actions: `setSubscribed`, `setEntitlement`, `expire`, `setLoading`, `setProducts`,
+`setProductsResult`, `setStoreUnavailable`, `setCurrentPurchase`,
+`setEligibleForIntro`, `reset`.
 
 ### useIAPContext
 
 | Property | Type | Description |
 |----------|------|-------------|
 | `connected` | `boolean` | StoreKit connection status |
-| `requestPurchase` | `function \| null` | Initiate purchase |
+| `requestPurchase` | `function \| null` | Raw expo-iap pass-through; `null` when no store |
 | `restorePurchases` | `() => Promise<void>` | Restore previous purchases |
+| `finishTransaction` | `(purchase) => Promise<void>` | Acknowledge under `deferFinish` |
 
-## Notes
+## Scope
 
-- iOS focused (Android support planned)
-- Expo Go not supported (requires dev build)
-- Subscription state persisted to AsyncStorage
-- Expiration validated on app launch
+What this handles:
+
+- Subscriptions on iOS (StoreKit 2) and Android (Play Billing), expo-iap 3.4–4.x
+- Auto-renew off but still inside the paid period — **access is kept**
+- A 16-day grace window, matching Apple's billing retry
+- Acknowledgement on both the promise and the event path, exactly once, and
+  retryable when the store rejects the finish
+- Intro free-trial detection across five different field shapes
+
+What it does **not** handle:
+
+- Server-side receipt validation or account-based entitlement — this is device
+  gating. Anyone with a backend should validate there too.
+- Upgrade/downgrade proration and offer selection
+- Consumables end to end (`productType: 'in-app'` is wired but unexercised)
+- Real-device coverage. Every test drives a fake port; StoreKit sandbox, Play
+  Billing, Ask to Buy and promo redemption still need manual verification.
+
+Android is code-complete but has not shipped to Play from this codebase.
 
 ## License
 

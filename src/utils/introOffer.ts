@@ -195,14 +195,23 @@ function fromDiscountsIOS(f: IntroFields): IntroPeriod | null {
   return null;
 }
 
+function isZeroMicros(raw: unknown): boolean {
+  if (raw == null) return false;
+  if (typeof raw === 'number') return raw === 0;
+  if (typeof raw !== 'string' || raw.trim() === '') return false;
+  return Number(raw) === 0;
+}
+
 function fromAndroid(f: IntroFields): IntroPeriod | null {
   if (!Array.isArray(f.subscriptionOfferDetailsAndroid)) return null;
   for (const offer of f.subscriptionOfferDetailsAndroid) {
     const phases = offer?.pricingPhases?.pricingPhaseList;
     if (!Array.isArray(phases)) continue;
     for (const phase of phases) {
-      // A free-trial pricing phase is billed at zero micros.
-      if (phase?.priceAmountMicros === '0') {
+      // A free-trial pricing phase is billed at zero micros. Play returns the
+      // amount as a string, expo-iap's Android bridge has returned it as a
+      // number — compare numerically so neither shape is missed.
+      if (phase != null && isZeroMicros(phase.priceAmountMicros)) {
         const trial = parseIso8601Period(phase.billingPeriod);
         if (trial) return trial;
       }
