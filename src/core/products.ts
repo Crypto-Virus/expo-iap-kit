@@ -13,6 +13,20 @@ export interface ProductsDeps {
   mergeFallbacks: boolean;
 }
 
+/** The result when the store did not answer. One place decides whether a
+ *  fallback table counts as an answer, because three call sites ask. */
+export function fallbackResult(
+  fallbackProducts: RawProduct[],
+  error?: { code?: string; message?: string }
+): ProductsResult {
+  return {
+    products: [],
+    fallbackProducts,
+    source: fallbackProducts.length > 0 ? 'fallback' : 'none',
+    error,
+  };
+}
+
 function idOf(product: RawProduct): string | null {
   const id = product.id ?? product.productId;
   return typeof id === 'string' && id.length > 0 ? id : null;
@@ -42,13 +56,7 @@ function merge(store: RawProduct[], fallback: RawProduct[]): RawProduct[] {
 export async function runFetchProducts(
   deps: ProductsDeps
 ): Promise<ProductsResult> {
-  if (deps.productIds.length === 0) {
-    return {
-      products: [],
-      fallbackProducts: deps.fallbackProducts,
-      source: deps.fallbackProducts.length > 0 ? 'fallback' : 'none',
-    };
-  }
+  if (deps.productIds.length === 0) return fallbackResult(deps.fallbackProducts);
 
   const answer = await attempt(() =>
     deps.iap.fetchProducts({ skus: deps.productIds, type: deps.productType })
@@ -60,12 +68,10 @@ export async function runFetchProducts(
         `[iap] product fetch failed: ${answer.message ?? answer.code ?? 'unknown'}`
       );
     }
-    return {
-      products: [],
-      fallbackProducts: deps.fallbackProducts,
-      source: deps.fallbackProducts.length > 0 ? 'fallback' : 'none',
-      error: answer.ok ? undefined : { code: answer.code, message: answer.message },
-    };
+    return fallbackResult(
+      deps.fallbackProducts,
+      answer.ok ? undefined : { code: answer.code, message: answer.message }
+    );
   }
 
   return {

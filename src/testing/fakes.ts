@@ -1,6 +1,7 @@
 import type {
   ClockPort,
   IapPort,
+  LoggerPort,
   StoragePort,
   PlatformPort,
 } from '../core/ports';
@@ -62,6 +63,25 @@ export function createMemoryStorage(
     },
   };
   return storage;
+}
+
+export interface RecordingLogger extends LoggerPort {
+  readonly warnings: { message: string; error?: unknown }[];
+  readonly errors: { message: string; error?: unknown }[];
+}
+
+export function createRecordingLogger(): RecordingLogger {
+  const logger: RecordingLogger = {
+    warnings: [],
+    errors: [],
+    warn: (message, error) => {
+      logger.warnings.push({ message, error });
+    },
+    error: (message, error) => {
+      logger.errors.push({ message, error });
+    },
+  };
+  return logger;
 }
 
 export const iosPlatform: PlatformPort = { os: 'ios' };

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { createFinisher } from './finish';
 import { purchaseRequestFor, runPurchase } from './purchase';
 import type { PurchaseDeps } from './purchase';
-import type { LoggerPort } from './ports';
+import { silentLogger } from './ports';
 import type { PurchaseOutcome, RawPurchase } from './types';
 import {
   androidPlatform,
@@ -18,27 +18,9 @@ const DAY = 86_400_000;
 
 const clock = createFakeClock();
 
-interface RecordingLogger extends LoggerPort {
-  readonly warnings: string[];
-}
-
-function recordingLogger(): RecordingLogger {
-  const warnings: string[] = [];
-  return {
-    warnings,
-    warn: (message) => {
-      warnings.push(message);
-    },
-    error: (message) => {
-      warnings.push(message);
-    },
-  };
-}
-
 interface Harness {
   iap: FakeIapPort;
   deps: PurchaseDeps;
-  logger: RecordingLogger;
   finishCalls: () => number;
   refreshCalls: () => number;
 }
@@ -49,13 +31,12 @@ function setup(
 ): Harness {
   const iap = createFakeIapPort(script);
   const platform = overrides.platform ?? iosPlatform;
-  const logger = recordingLogger();
   let refreshes = 0;
   const deps: PurchaseDeps = {
     iap,
     platform,
-    logger,
-    finisher: createFinisher({ iap, platform, logger }),
+    logger: silentLogger,
+    finisher: createFinisher({ iap, platform, logger: silentLogger }),
     productType: 'subs',
     refreshEntitlement: async () => {
       refreshes += 1;
@@ -65,7 +46,6 @@ function setup(
   return {
     iap,
     deps,
-    logger,
     // `calls` has no key until the call happens; `?? 0` keeps "never called"
     // distinct from a failed assertion on `undefined`.
     finishCalls: () => iap.calls.finishTransaction ?? 0,

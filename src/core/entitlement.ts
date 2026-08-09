@@ -77,6 +77,24 @@ export function isEntitledRow(
   return true;
 }
 
+/** The entitled record a row grants. One reading of the row, so a store answer
+ *  and a transaction in hand can never disagree about what the row says. */
+function entitledFrom(
+  row: EntitlementRow,
+  source: EntitlementSource,
+  checkedAt: number
+): Entitlement {
+  return {
+    status: 'entitled',
+    productId: typeof row.productId === 'string' ? row.productId : null,
+    expiresAt: numberOrNull(row.expirationDateIOS),
+    willRenew:
+      boolOrNull(row.autoRenewingAndroid) ?? boolOrNull(row.isAutoRenewing),
+    source,
+    checkedAt,
+  };
+}
+
 /**
  * Reduce store rows to one entitlement. The winner is the row expiring LAST —
  * picking `rows[0]` reports the superseded plan after an upgrade.
@@ -113,15 +131,7 @@ export function pickEntitlement(
     }
   }
 
-  return {
-    status: 'entitled',
-    productId: typeof winner.productId === 'string' ? winner.productId : null,
-    expiresAt,
-    willRenew:
-      boolOrNull(winner.autoRenewingAndroid) ?? boolOrNull(winner.isAutoRenewing),
-    source,
-    checkedAt: now,
-  };
+  return entitledFrom(winner, source, now);
 }
 
 /**
@@ -149,19 +159,9 @@ export function applyStoreAnswer(
  */
 export function applyPurchase(
   purchase: RawPurchase,
-  platform: PlatformPort,
   clock: ClockPort
 ): Entitlement {
-  return {
-    status: 'entitled',
-    productId: typeof purchase.productId === 'string' ? purchase.productId : null,
-    expiresAt: numberOrNull(purchase.expirationDateIOS),
-    willRenew:
-      boolOrNull(purchase.autoRenewingAndroid) ??
-      boolOrNull(purchase.isAutoRenewing),
-    source: 'purchase',
-    checkedAt: clock.now(),
-  };
+  return entitledFrom(purchase, 'purchase', clock.now());
 }
 
 /**
@@ -187,18 +187,13 @@ export function encodeRecord(entitlement: Entitlement): string {
 }
 
 /**
- * Decode a persisted record. A v1 record (`{isSubscribed, expiresAt}`, written
- * by the zustand store before this module existed) maps `false` to `unknown`,
- * not `not-entitled` — a stale negative must never outrank the store.
+ * Read an already-parsed record. A v1 record (`{isSubscribed, expiresAt}`,
+ * written by the zustand store before this module existed) maps `false` to
+ * `unknown`, not `not-entitled` — a stale negative must never outrank the
+ * store. The zustand `migrate` hook reads the same shape, so it decodes here
+ * rather than restating the rule.
  */
-export function decodeRecord(raw: string | null): Entitlement | null {
-  if (!raw) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
+export function entitlementFromRecord(parsed: unknown): Entitlement | null {
   if (!parsed || typeof parsed !== 'object') return null;
   const row = parsed as Record<string, unknown>;
 
@@ -232,4 +227,14 @@ export function decodeRecord(raw: string | null): Entitlement | null {
   }
 
   return null;
+}
+
+/** Decode a persisted record. Malformed JSON reads as "nothing stored". */
+export function decodeRecord(raw: string | null): Entitlement | null {
+  if (!raw) return null;
+  try {
+    return entitlementFromRecord(JSON.parse(raw));
+  } catch {
+    return null;
+  }
 }

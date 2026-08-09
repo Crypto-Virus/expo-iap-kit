@@ -204,13 +204,18 @@ export function useIAPSetup(config: UseIAPSetupConfig): UseIAPSetupReturn {
 
       setConnected(answer.ok);
       setStoreUnavailable(!answer.ok);
+
+      // Two independent round-trips. Products are fetched even when the store
+      // is out: `getProducts` cannot reject and reports `source: 'fallback'`,
+      // and a paywall with fallback copy converts where a blank one never does.
+      const [result] = await Promise.all([
+        core.getProducts(),
+        answer.ok ? core.refreshEntitlement() : undefined,
+      ]);
+      if (cancelled) return;
+      setProductsResult(result);
+
       if (!answer.ok) {
-        // Still publish the shipped prices: a paywall with fallback copy
-        // converts, a blank one never does. `getProducts` cannot reject and
-        // reports `source: 'fallback'` while the store is out.
-        const offline = await core.getProducts();
-        if (cancelled) return;
-        setProductsResult(offline);
         setLoading(false);
         configRef.current.onStoreUnavailable?.({
           code: answer.code,
@@ -218,14 +223,7 @@ export function useIAPSetup(config: UseIAPSetupConfig): UseIAPSetupReturn {
         });
         return;
       }
-
-      const result = await core.getProducts();
-      if (cancelled) return;
-      setProductsResult(result);
       if (result.error) configRef.current.onProductsError?.(result.error);
-
-      await core.refreshEntitlement();
-      if (cancelled) return;
 
       const eligible = await core.checkIntroEligibility();
       if (cancelled) return;

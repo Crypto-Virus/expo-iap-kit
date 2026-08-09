@@ -8,7 +8,6 @@
 
 export {
   createIapCore,
-  type EntitlementCodec,
   type IapCore,
   type IapCoreConfig,
 } from './core/createIapCore';

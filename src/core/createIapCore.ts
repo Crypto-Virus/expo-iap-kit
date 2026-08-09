@@ -10,7 +10,7 @@ import {
 } from './entitlement';
 import { attempt, classifyStoreError, isUnavailableCode } from './errors';
 import { createFinisher, type Finisher } from './finish';
-import { runFetchProducts } from './products';
+import { fallbackResult, runFetchProducts } from './products';
 import { runPurchase } from './purchase';
 import { runRestore } from './restore';
 import {
@@ -34,11 +34,6 @@ import type {
 } from './types';
 import { getSubscriptionGroupId } from '../utils/introOffer';
 
-export interface EntitlementCodec {
-  encode(entitlement: Entitlement): string;
-  decode(raw: string | null): Entitlement | null;
-}
-
 export interface IapCoreConfig {
   /** The store. `createExpoIapPort(mod)` in production, a fake in tests. */
   iap: IapPort;
@@ -54,7 +49,6 @@ export interface IapCoreConfig {
    *  after three days, so a deferring caller MUST call `finish` itself. */
   deferFinish?: boolean;
   storageKey?: string;
-  codec?: EntitlementCodec;
   gracePeriodMs?: number;
   fallbackProducts?: RawProduct[];
   mergeFallbacks?: boolean;
@@ -84,15 +78,9 @@ export interface IapCore {
 
 const DEFAULT_STORAGE_KEY = 'expo-iap-kit-entitlement';
 
-const defaultCodec: EntitlementCodec = {
-  encode: encodeRecord,
-  decode: decodeRecord,
-};
-
 export function createIapCore(config: IapCoreConfig): IapCore {
   const clock = config.clock ?? systemClock;
   const logger = config.logger ?? silentLogger;
-  const codec = config.codec ?? defaultCodec;
   const storageKey = config.storageKey ?? DEFAULT_STORAGE_KEY;
   const productType = config.productType ?? 'subs';
   const graceMs = config.gracePeriodMs ?? DEFAULT_GRACE_MS;
@@ -141,7 +129,7 @@ export function createIapCore(config: IapCoreConfig): IapCore {
     if (!config.storage) return;
     if (next.status === 'unknown') return;
     try {
-      await config.storage.setItem(storageKey, codec.encode(next));
+      await config.storage.setItem(storageKey, encodeRecord(next));
     } catch (error) {
       logger.warn('[iap] persisting the entitlement failed', error);
     }
@@ -174,7 +162,7 @@ export function createIapCore(config: IapCoreConfig): IapCore {
          */
         const grants = isEntitledRow(purchase, config.platform, clock.now());
         if (grants) {
-          set(applyPurchase(purchase, config.platform, clock));
+          set(applyPurchase(purchase, clock));
           emitPurchase({
             status: 'purchased',
             productId: typeof purchase.productId === 'string' ? purchase.productId : '',
@@ -288,7 +276,7 @@ export function createIapCore(config: IapCoreConfig): IapCore {
         logger.warn('[iap] reading the persisted entitlement failed', error);
         return entitlement;
       }
-      const cached = codec.decode(raw);
+      const cached = decodeRecord(raw);
       if (cached === null) return entitlement;
       // A live store answer outranks disk; only seed while there is none.
       if (entitlement.status !== 'unknown') return entitlement;
@@ -316,12 +304,10 @@ export function createIapCore(config: IapCoreConfig): IapCore {
     async getProducts() {
       const connected = await connect();
       if (!connected.ok) {
-        return {
-          products: [],
-          fallbackProducts,
-          source: fallbackProducts.length > 0 ? 'fallback' : 'none',
-          error: { code: connected.code, message: connected.message },
-        };
+        return fallbackResult(fallbackProducts, {
+          code: connected.code,
+          message: connected.message,
+        });
       }
       const result = await runFetchProducts({
         iap: config.iap,
@@ -359,7 +345,7 @@ export function createIapCore(config: IapCoreConfig): IapCore {
         productId
       );
       if (outcome.status === 'purchased') {
-        set(applyPurchase(outcome.purchase, config.platform, clock));
+        set(applyPurchase(outcome.purchase, clock));
       }
       if (outcome.status === 'failed') noteStoreFailure(outcome.code);
       return outcome;

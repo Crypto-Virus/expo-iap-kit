@@ -1,36 +1,17 @@
 import { describe, expect, test } from 'bun:test';
 import { canFinish, createFinisher, finishKeyOf } from './finish';
-import type { LoggerPort } from './ports';
 import type { RawPurchase } from './types';
 import {
   androidPlatform,
   createFakeClock,
   createFakeIapPort,
+  createRecordingLogger,
   iosPlatform,
   storeError,
   type FakeIapPort,
 } from '../testing/fakes';
 
 const clock = createFakeClock();
-
-interface RecordingLogger extends LoggerPort {
-  warnings: { message: string; error?: unknown }[];
-  errors: { message: string; error?: unknown }[];
-}
-
-function createRecordingLogger(): RecordingLogger {
-  const logger: RecordingLogger = {
-    warnings: [],
-    errors: [],
-    warn: (message, error) => {
-      logger.warnings.push({ message, error });
-    },
-    error: (message, error) => {
-      logger.errors.push({ message, error });
-    },
-  };
-  return logger;
-}
 
 interface FinishCall {
   purchase: RawPurchase;

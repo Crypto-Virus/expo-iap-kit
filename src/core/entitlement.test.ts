@@ -318,7 +318,6 @@ describe('applyPurchase', () => {
 
     const granted = applyPurchase(
       { productId: 'pro.monthly', purchaseToken: 'token-1' },
-      androidPlatform,
       clock
     );
 
@@ -341,7 +340,6 @@ describe('applyPurchase', () => {
         expirationDateIOS: clock.now() + 365 * DAY,
         isAutoRenewing: false,
       },
-      iosPlatform,
       clock
     );
 

@@ -293,7 +293,7 @@ Everything in `UseIAPSetupConfig`, plus `children`.
 | `isEligibleForIntro` | `boolean \| null` | Intro offer eligibility (iOS); `null` is undetermined |
 | `expiresAt` | `number \| null` | Subscription expiration timestamp |
 
-Actions: `setSubscribed`, `setEntitlement`, `expire`, `setLoading`, `setProducts`,
+Actions: `setSubscribed`, `setEntitlement`, `setLoading`, `setProducts`,
 `setProductsResult`, `setStoreUnavailable`, `setCurrentPurchase`,
 `setEligibleForIntro`, `reset`.
 

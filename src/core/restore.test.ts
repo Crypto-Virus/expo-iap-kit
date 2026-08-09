@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { runRestore, type RestoreDeps } from './restore';
-import type { LoggerPort, PlatformPort } from './ports';
+import type { PlatformPort } from './ports';
 import type {
   RawActiveSubscription,
   RawPurchase,
@@ -10,33 +10,15 @@ import {
   androidPlatform,
   createFakeClock,
   createFakeIapPort,
+  createRecordingLogger,
   iosPlatform,
   storeError,
   type FakeIapPort,
+  type RecordingLogger,
 } from '../testing/fakes';
 
 const DAY = 24 * 60 * 60 * 1000;
 const PRODUCT_IDS = ['pro.monthly', 'pro.yearly'];
-
-interface RecordingLogger extends LoggerPort {
-  readonly warnings: string[];
-  readonly errors: string[];
-}
-
-function recordingLogger(): RecordingLogger {
-  const warnings: string[] = [];
-  const errors: string[] = [];
-  return {
-    warnings,
-    errors,
-    warn: (message: string) => {
-      warnings.push(message);
-    },
-    error: (message: string) => {
-      errors.push(message);
-    },
-  };
-}
 
 function makeDeps(options: {
   iap: FakeIapPort;
@@ -49,7 +31,7 @@ function makeDeps(options: {
     iap: options.iap,
     platform: options.platform ?? iosPlatform,
     clock: createFakeClock(options.now),
-    logger: options.logger ?? recordingLogger(),
+    logger: options.logger ?? createRecordingLogger(),
     productIds: options.productIds ?? PRODUCT_IDS,
   };
 }
@@ -267,7 +249,7 @@ describe('runRestore — every answer decides, not the fastest one', () => {
   });
 
   test('a rejecting restorePurchases does not fail a restore the queries can answer', async () => {
-    const logger = recordingLogger();
+    const logger = createRecordingLogger();
     const iap = createFakeIapPort({
       restore: storeError('sync-error', 'syncIOS blew up'),
       activeSubscriptions: [
