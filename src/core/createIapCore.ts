@@ -25,6 +25,7 @@ import {
 } from './ports';
 import type {
   Entitlement,
+  EntitlementRow,
   ProductsResult,
   PurchaseOutcome,
   RawProduct,
@@ -44,6 +45,9 @@ export interface IapCoreConfig {
   clock?: ClockPort;
   logger?: LoggerPort;
   productType?: 'subs' | 'in-app';
+  /** One-time purchases (a lifetime unlock) sold beside `productIds`. They are
+   *  fetched as `in-app` and count toward the entitlement while owned. */
+  nonConsumableIds?: string[];
   isConsumable?: boolean;
   /** Hand acknowledgement to the caller. Play refunds an unacknowledged purchase
    *  after three days, so a deferring caller MUST call `finish` itself. */
@@ -83,6 +87,7 @@ export function createIapCore(config: IapCoreConfig): IapCore {
   const logger = config.logger ?? silentLogger;
   const storageKey = config.storageKey ?? DEFAULT_STORAGE_KEY;
   const productType = config.productType ?? 'subs';
+  const nonConsumableIds = config.nonConsumableIds ?? [];
   const graceMs = config.gracePeriodMs ?? DEFAULT_GRACE_MS;
   const fallbackProducts = config.fallbackProducts ?? [];
 
@@ -235,12 +240,42 @@ export function createIapCore(config: IapCoreConfig): IapCore {
     return connectPromise;
   }
 
+  /**
+   * Everything the store says this user owns. Subscriptions alone are one call;
+   * one-time purchases only show up in `getAvailablePurchases`, and then, as in
+   * restore, either answer proves a purchase but both must answer to disprove one.
+   */
+  async function queryOwned(): Promise<StoreAnswer<readonly EntitlementRow[]>> {
+    const subscriptions = attempt(() =>
+      config.iap.getActiveSubscriptions(config.productIds)
+    );
+    if (nonConsumableIds.length === 0) return subscriptions;
+    const [active, available] = await Promise.all([
+      subscriptions,
+      attempt(() =>
+        config.iap.getAvailablePurchases({ onlyIncludeActiveItemsIOS: true })
+      ),
+    ]);
+    const rows: EntitlementRow[] = [
+      ...(active.ok ? active.value : []),
+      ...(available.ok
+        ? available.value.filter((row) =>
+            nonConsumableIds.includes(row.productId ?? '')
+          )
+        : []),
+    ];
+    const failure = !active.ok ? active : !available.ok ? available : null;
+    const now = clock.now();
+    if (failure && !rows.some((row) => isEntitledRow(row, config.platform, now))) {
+      return failure;
+    }
+    return { ok: true, value: rows };
+  }
+
   async function refreshEntitlement(): Promise<Entitlement> {
     const connected = await connect();
     if (!connected.ok) return entitlement;
-    const answer = await attempt(() =>
-      config.iap.getActiveSubscriptions(config.productIds)
-    );
+    const answer = await queryOwned();
     storeError = answer.ok ? null : { code: answer.code, message: answer.message };
     if (!answer.ok) noteStoreFailure(answer.code);
     return set(applyStoreAnswer(entitlement, answer, config.platform, clock));
@@ -314,6 +349,7 @@ export function createIapCore(config: IapCoreConfig): IapCore {
         logger,
         productIds: config.productIds,
         productType,
+        nonConsumableIds,
         fallbackProducts,
         mergeFallbacks: config.mergeFallbacks ?? false,
       });
@@ -365,7 +401,7 @@ export function createIapCore(config: IapCoreConfig): IapCore {
         platform: config.platform,
         clock,
         logger,
-        productIds: config.productIds,
+        productIds: [...config.productIds, ...nonConsumableIds],
       });
       if (outcome.status === 'restored') set(outcome.entitlement);
       // `runRestore` reports this ONLY when both queries answered, so it is a

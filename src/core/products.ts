@@ -7,6 +7,8 @@ export interface ProductsDeps {
   logger: LoggerPort;
   productIds: string[];
   productType: 'subs' | 'in-app';
+  /** One-time purchases, fetched as `in-app` beside `productIds`. */
+  nonConsumableIds?: string[];
   fallbackProducts: RawProduct[];
   /** Off by default: consumers that gate their CTA on `products.length` must not
    *  be told the store answered when it did not. Read `source` instead. */
@@ -56,29 +58,37 @@ function merge(store: RawProduct[], fallback: RawProduct[]): RawProduct[] {
 export async function runFetchProducts(
   deps: ProductsDeps
 ): Promise<ProductsResult> {
-  if (deps.productIds.length === 0) return fallbackResult(deps.fallbackProducts);
+  // The store fetches one product type per call.
+  const queries = [
+    { skus: deps.productIds, type: deps.productType },
+    { skus: deps.nonConsumableIds ?? [], type: 'in-app' as const },
+  ].filter((query) => query.skus.length > 0);
+  if (queries.length === 0) return fallbackResult(deps.fallbackProducts);
 
-  const answer = await attempt(() =>
-    deps.iap.fetchProducts({ skus: deps.productIds, type: deps.productType })
+  const answers = await Promise.all(
+    queries.map((query) => attempt(() => deps.iap.fetchProducts(query)))
   );
-
-  if (!answer.ok || answer.value.length === 0) {
-    if (!answer.ok) {
-      deps.logger.warn(
-        `[iap] product fetch failed: ${answer.message ?? answer.code ?? 'unknown'}`
-      );
-    }
-    return fallbackResult(
-      deps.fallbackProducts,
-      answer.ok ? undefined : { code: answer.code, message: answer.message }
+  const products = answers.flatMap((answer) => (answer.ok ? answer.value : []));
+  const failure = answers.find((answer) => !answer.ok);
+  const error =
+    failure && !failure.ok
+      ? { code: failure.code, message: failure.message }
+      : undefined;
+  if (error) {
+    deps.logger.warn(
+      `[iap] product fetch failed: ${error.message ?? error.code ?? 'unknown'}`
     );
   }
 
+  if (products.length === 0) return fallbackResult(deps.fallbackProducts, error);
+
+  // A half-answered fetch still sells what did load, and reports the rest.
   return {
     products: deps.mergeFallbacks
-      ? merge(answer.value, deps.fallbackProducts)
-      : answer.value,
+      ? merge(products, deps.fallbackProducts)
+      : products,
     fallbackProducts: deps.fallbackProducts,
     source: 'store',
+    ...(error && { error }),
   };
 }

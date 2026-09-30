@@ -231,3 +231,42 @@ describe('runFetchProducts — what reaches the store', () => {
     expect(fetchArgs(iap)[0]).toEqual({ skus: [MONTHLY], type: 'subs' });
   });
 });
+
+describe('runFetchProducts — one-time purchases', () => {
+  const LIFETIME = 'pro.lifetime';
+
+  /** Answer each fetch with the rows for the product type it asked for. */
+  function answerByType(iap: FakeIapPort, subs: RawProduct[], inApp: RawProduct[] | Error): void {
+    iap.script.products = () => {
+      const { type } = fetchArgs(iap).at(-1)!;
+      if (type !== 'in-app') return Promise.resolve(subs);
+      return inApp instanceof Error ? Promise.reject(inApp) : Promise.resolve(inApp);
+    };
+  }
+
+  test('fetches them as in-app beside the subscriptions and returns both', async () => {
+    const iap = createFakeIapPort();
+    answerByType(iap, [product(MONTHLY), product(YEARLY)], [product(LIFETIME)]);
+
+    const result = await runFetchProducts(deps(iap, { nonConsumableIds: [LIFETIME] }));
+
+    expect(fetchArgs(iap)).toEqual([
+      { skus: [MONTHLY, YEARLY], type: 'subs' },
+      { skus: [LIFETIME], type: 'in-app' },
+    ]);
+    expect(result.source).toBe('store');
+    expect(result.products.map((p) => p.id)).toEqual([MONTHLY, YEARLY, LIFETIME]);
+    expect(result.error).toBeUndefined();
+  });
+
+  test('a failed one-time fetch still sells the subscriptions, and reports the failure', async () => {
+    const iap = createFakeIapPort();
+    answerByType(iap, [product(MONTHLY)], storeError('network-error'));
+
+    const result = await runFetchProducts(deps(iap, { nonConsumableIds: [LIFETIME] }));
+
+    expect(result.source).toBe('store');
+    expect(result.products.map((p) => p.id)).toEqual([MONTHLY]);
+    expect(result.error?.code).toBe('network-error');
+  });
+});

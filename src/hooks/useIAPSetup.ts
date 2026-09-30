@@ -20,6 +20,8 @@ export interface UseIAPSetupConfig {
   /** Off means no store is touched at all — no module load, no connection. */
   enabled?: boolean;
   productType?: 'subs' | 'in-app';
+  /** One-time purchases (a lifetime unlock) sold beside `productIds`. */
+  nonConsumableIds?: string[];
   isConsumable?: boolean;
   /** Shipped prices used when the store cannot answer. Not merged into
    *  `products` unless `mergeFallbacks` is set. */
@@ -88,7 +90,10 @@ export function useIAPSetup(config: UseIAPSetupConfig): UseIAPSetupReturn {
     configRef.current = config;
   });
 
-  const idsKey = productIds.join('\u0000');
+  // Either list changing rebuilds the core.
+  const idsKey = [...productIds, '', ...(config.nonConsumableIds ?? [])].join(
+    '\u0000'
+  );
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const ids = useMemo(() => productIds, [idsKey]);
 
@@ -127,6 +132,7 @@ export function useIAPSetup(config: UseIAPSetupConfig): UseIAPSetupReturn {
         platform: rnPlatform,
         productIds: ids,
         productType: current.productType ?? 'subs',
+        nonConsumableIds: current.nonConsumableIds ?? [],
         isConsumable: current.isConsumable ?? false,
         deferFinish: current.deferFinish ?? false,
         mergeFallbacks: current.mergeFallbacks ?? false,

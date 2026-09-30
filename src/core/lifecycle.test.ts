@@ -136,6 +136,66 @@ describe('refreshEntitlement', () => {
   });
 });
 
+describe('refreshEntitlement with one-time purchases', () => {
+  const LIFETIME = 'pro.lifetime';
+  const lifetimeRow: RawPurchase = {
+    productId: LIFETIME,
+    transactionId: 'lifetime-1',
+    purchaseState: 'purchased',
+    expirationDateIOS: null,
+  };
+
+  test('entitles an owned one-time purchase with no subscription active', async () => {
+    const { core, iap } = setup({ nonConsumableIds: [LIFETIME] });
+    iap.script.activeSubscriptions = [];
+    iap.script.availablePurchases = [
+      lifetimeRow,
+      { ...lifetimeRow, productId: 'someone.elses', transactionId: 'x' },
+    ];
+
+    const result = await core.refreshEntitlement();
+
+    expect(result.status).toBe('entitled');
+    expect(result.productId).toBe(LIFETIME);
+    expect(result.expiresAt).toBeNull();
+  });
+
+  /* The subscriptions query alone answering "none" is not proof: the purchase
+   * that entitles this user lives in the query that failed. */
+  test('a failed purchases query cannot revoke a one-time purchase', async () => {
+    const { core, iap, storage } = setup({ nonConsumableIds: [LIFETIME] });
+    iap.script.availablePurchases = [lifetimeRow];
+    await core.refreshEntitlement();
+    await flush();
+    const persistedBefore = storage.data.get(KEY);
+
+    iap.script.activeSubscriptions = [];
+    iap.script.availablePurchases = storeError('network-error');
+    const after = await core.refreshEntitlement();
+    await flush();
+
+    expect(after.status).toBe('entitled');
+    expect(storage.data.get(KEY)).toBe(persistedBefore);
+  });
+
+  test('a subscriptions-only core never asks for purchases', async () => {
+    const { core, iap } = setup();
+    await core.refreshEntitlement();
+
+    expect(iap.calls.getAvailablePurchases ?? 0).toBe(0);
+  });
+
+  test('restore finds a one-time purchase', async () => {
+    const { core, iap } = setup({ nonConsumableIds: [LIFETIME] });
+    iap.script.availablePurchases = [lifetimeRow];
+
+    const outcome = await core.restore();
+
+    expect(outcome.status).toBe('restored');
+    expect(core.getEntitlement().productId).toBe(LIFETIME);
+  });
+});
+
 describe('hydrate', () => {
   test('seeds the status from a persisted record', async () => {
     const { core, storage, clock } = setup();
