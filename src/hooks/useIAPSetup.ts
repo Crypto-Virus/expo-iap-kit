@@ -9,9 +9,10 @@ import {
   type LoggerPort,
   type StoragePort,
 } from '../core/ports';
-import type { PurchaseOutcome, RawProduct } from '../core/types';
+import type { PurchaseOutcome, PurchaseProof, RawProduct } from '../core/types';
 import { useSubscription } from '../store/useSubscription';
 import { isExpoGo } from '../utils/isExpoGo';
+import { reportRestore } from './restoreCallbacks';
 
 export interface UseIAPSetupConfig {
   productIds: string[];
@@ -40,7 +41,9 @@ export interface UseIAPSetupConfig {
   onPurchaseError?: (error: { code?: string; message?: string }) => void;
   /** Ask to Buy awaiting approval, or a deferred Play payment. Not a failure. */
   onPurchasePending?: (info: { code?: string }) => void;
-  onRestoreSuccess?: (purchases: any[]) => void;
+  /** `proofs` is what a server needs to move the restored subscription onto
+   *  the signed-in account: one per distinct store token in `purchases`. */
+  onRestoreSuccess?: (purchases: any[], proofs?: PurchaseProof[]) => void;
   /** The store could not answer. Never report this as "no purchase found". */
   onRestoreError?: (error?: { code?: string; message?: string }) => void;
   onNoSubscriptionFound?: () => void;
@@ -266,19 +269,8 @@ export function useIAPSetup(config: UseIAPSetupConfig): UseIAPSetupReturn {
     const outcome = await core.restore();
     setLoading(false);
 
-    if (outcome.status === 'restored') {
-      handlers.onRestoreSuccess?.(outcome.purchases);
-      return;
-    }
-    if (outcome.status === 'store-unavailable') {
-      setStoreUnavailable(true);
-      handlers.onRestoreError?.({ code: outcome.code, message: outcome.message });
-      return;
-    }
-    // The store answered and there is nothing to restore. Only a user who was
-    // subscribed a moment ago has actually lapsed.
-    if (wasSubscribed) handlers.onSubscriptionExpired?.();
-    else handlers.onNoSubscriptionFound?.();
+    if (outcome.status === 'store-unavailable') setStoreUnavailable(true);
+    reportRestore(outcome, handlers, wasSubscribed);
   }, [core, setLoading, setStoreUnavailable]);
 
   /** Raw pass-through: callers drive expo-iap's own request shape. */

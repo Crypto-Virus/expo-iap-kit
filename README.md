@@ -246,12 +246,86 @@ import { createFakeIapPort, createFakeClock, iosPlatform } from 'expo-iap-kit/te
 | `lastStoreError()` | `{code?, message?} \| null` | Why the last call could not be answered. |
 | `subscribe(fn)` | `Unsubscribe` | Entitlement changes, including store-pushed ones. |
 | `getProducts()` | `ProductsResult` | Never rejects. |
-| `purchase(id)` | `PurchaseOutcome` | Acknowledges on success unless `deferFinish`. |
-| `restore()` | `RestoreOutcome` | Decided once from every query, not from the first to answer. |
+| `purchase(id)` | `PurchaseOutcome` | Acknowledges on success unless `deferFinish`. `'purchased'` carries `proof`. |
+| `restore()` | `RestoreOutcome` | Decided once from every query, not from the first to answer. `'restored'` carries `proofs`. |
 | `finish(purchase)` | `void` | Acknowledge exactly once; a failed finish stays retryable. |
 | `checkIntroEligibility()` | `boolean \| null` | `null` means undetermined, never "not eligible". |
 | `onPurchaseEvent(fn)` | `Unsubscribe` | Ask to Buy approvals and launch replays. |
 | `dispose()` | `void` | Removes listeners and closes the connection. |
+
+## Moving a subscription between accounts
+
+One Apple ID holds one subscription per subscription group. When the same
+person signs in to a second account in your app, StoreKit hands back the
+subscription the first account already claimed, and a server that ties
+subscriptions to accounts refuses it. Restore is how the user moves it: tapping
+it is explicit consent, and the restore result carries the proof your server
+needs.
+
+The kit stays backend-free and only surfaces that proof. Every restored row with
+a store token yields one `PurchaseProof`, deduped by token (restore pools two
+store queries that usually report the same transaction):
+
+```ts
+interface PurchaseProof {
+  platform: 'ios' | 'android';
+  productId: string | null;
+  transactionId: string | null;
+  signedTransaction: string | null; // iOS StoreKit JWS
+  purchaseToken: string | null;     // Android Play token
+}
+```
+
+On restore, send `proofs[].signedTransaction` to your server. With RevenueRat,
+that is `POST /v1/subscribers/:id/restore` with `signed_transactions`:
+
+```tsx
+<IAPKitProvider
+  productIds={['my_weekly_sub', 'my_yearly_sub']}
+  // The kit does not await this callback, so it must handle its own errors.
+  onRestoreSuccess={async (purchases, proofs = []) => {
+    const signed = proofs.flatMap((p) => p.signedTransaction ?? []);
+    try {
+      if (signed.length > 0) {
+        const res = await fetch(`${API_URL}/v1/subscribers/${encodeURIComponent(userId)}/restore`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${PUBLIC_API_KEY}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ signed_transactions: signed }),
+        });
+        if (!res.ok) {
+          const { code } = await res.json().catch(() => ({}));
+          showRestoreError(code); // e.g. 'nothing_restorable'
+          return;
+        }
+      }
+      await refreshProfile();
+    } catch {
+      showRestoreError();
+    }
+  }}
+>
+```
+
+Headless, the same list is on the outcome:
+
+```ts
+const outcome = await core.restore();
+if (outcome.status === 'restored') await sendToServer(outcome.proofs);
+```
+
+- **Send the JWS, never the bare transaction id.** A transaction id is numeric
+  and partly guessable; the JWS is signed by StoreKit and a server can verify it
+  against Apple's root chain and your bundle id.
+- **Move on Restore, not on every purchase.** StoreKit replays transactions at
+  every launch, so moving automatically would bounce the subscription between
+  two accounts that share a phone.
+- A `'purchased'` outcome carries `proof` (or `null`) too, for a server that
+  records purchases as they happen.
+- `purchaseProof(row, platform)` and `purchaseProofs(rows, platform)` are
+  exported from both entry points for store rows you read yourself.
 
 ## API
 
@@ -272,7 +346,7 @@ Everything in `UseIAPSetupConfig`, plus `children`.
 | `onPurchaseSuccess` | `(purchase, finishTransaction) => void` | After a settled purchase |
 | `onPurchaseError` | `(error) => void` | Real failures, plus `code: 'user-cancelled'` |
 | `onPurchasePending` | `({code}) => void` | Ask to Buy / deferred payment. Not a failure. |
-| `onRestoreSuccess` | `(purchases) => void` | Restore found an entitlement |
+| `onRestoreSuccess` | `(purchases, proofs?) => void` | Restore found an entitlement. See [Moving a subscription between accounts](#moving-a-subscription-between-accounts) |
 | `onRestoreError` | `(error?) => void` | The store could not answer |
 | `onNoSubscriptionFound` | `() => void` | The store answered; nothing to restore |
 | `onSubscriptionExpired` | `() => void` | Nothing to restore, and the user was subscribed |
@@ -320,7 +394,8 @@ What this handles:
 What it does **not** handle:
 
 - Server-side receipt validation or account-based entitlement — this is device
-  gating. Anyone with a backend should validate there too.
+  gating. Anyone with a backend should validate there too; the kit only hands
+  over the [proof](#moving-a-subscription-between-accounts) to validate.
 - Upgrade/downgrade proration and offer selection
 - Consumables end to end (`productType: 'in-app'` is wired but unexercised)
 - Real-device coverage. Every test drives a fake port; StoreKit sandbox, Play

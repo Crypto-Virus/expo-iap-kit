@@ -49,6 +49,7 @@ export {
 
 export { runFetchProducts, type ProductsDeps } from './core/products';
 export { runPurchase, purchaseRequestFor, type PurchaseDeps } from './core/purchase';
+export { purchaseProof, purchaseProofs } from './core/proof';
 export { runRestore, type RestoreDeps } from './core/restore';
 
 export {
@@ -72,6 +73,7 @@ export type {
   EntitlementStatus,
   ProductsResult,
   PurchaseOutcome,
+  PurchaseProof,
   RawActiveSubscription,
   RawProduct,
   RawPurchase,

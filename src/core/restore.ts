@@ -1,5 +1,6 @@
 import { isEntitledRow, pickEntitlement } from './entitlement';
 import { attempt } from './errors';
+import { purchaseProofs } from './proof';
 import type { ClockPort, IapPort, LoggerPort, PlatformPort } from './ports';
 import type { EntitlementRow, RestoreOutcome } from './types';
 
@@ -76,5 +77,6 @@ export async function runRestore(deps: RestoreDeps): Promise<RestoreOutcome> {
     status: 'restored',
     entitlement: pickEntitlement(rows, deps.platform, deps.clock, 'store'),
     purchases: rows,
+    proofs: purchaseProofs(rows, deps.platform),
   };
 }

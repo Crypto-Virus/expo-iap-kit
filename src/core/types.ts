@@ -34,8 +34,29 @@ export type StoreAnswer<T> =
       message?: string;
     };
 
+/**
+ * What a server needs to tie a store purchase to an account: the StoreKit-signed
+ * JWS on iOS, the Play purchase token on Android. A bare transaction id proves
+ * nothing — it is guessable, and anyone can send it.
+ */
+export interface PurchaseProof {
+  platform: 'ios' | 'android';
+  productId: string | null;
+  transactionId: string | null;
+  /** iOS StoreKit JWS. */
+  signedTransaction: string | null;
+  /** Android Play purchase token. */
+  purchaseToken: string | null;
+}
+
 export type PurchaseOutcome =
-  | { status: 'purchased'; productId: string; purchase: RawPurchase }
+  | {
+      status: 'purchased';
+      productId: string;
+      purchase: RawPurchase;
+      /** Null when the transaction carries no token to prove it with. */
+      proof: PurchaseProof | null;
+    }
   /** User dismissed the sheet. Not an error; never alert. */
   | { status: 'cancelled'; productId: string }
   /** Ask to Buy awaiting a parent, a deferred Play payment, or a transaction the
@@ -46,7 +67,13 @@ export type PurchaseOutcome =
   | { status: 'failed'; productId: string; code?: string; message: string };
 
 export type RestoreOutcome =
-  | { status: 'restored'; entitlement: Entitlement; purchases: EntitlementRow[] }
+  | {
+      status: 'restored';
+      entitlement: Entitlement;
+      purchases: EntitlementRow[];
+      /** One per distinct token among `purchases`, for moving them to an account. */
+      proofs: PurchaseProof[];
+    }
   /** The store answered and there is nothing to restore. */
   | { status: 'nothing-to-restore' }
   /** The store could not answer. Must never reach a paying user as "no purchase". */

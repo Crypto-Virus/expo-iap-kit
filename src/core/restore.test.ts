@@ -321,3 +321,103 @@ describe('runRestore — every answer decides, not the fastest one', () => {
     expect(result.entitlement.expiresAt).toBe(now + 300 * DAY);
   });
 });
+
+describe('runRestore — proofs for moving a subscription between accounts', () => {
+  const JWS = 'eyJhbGciOiJFUzI1NiJ9.payload.signature';
+
+  test('carries one proof per transaction, though both queries report it', async () => {
+    const now = 1_700_000_000_000;
+    const iap = createFakeIapPort({
+      activeSubscriptions: [
+        {
+          productId: 'pro.monthly',
+          isActive: true,
+          transactionId: 'tx-1',
+          expirationDateIOS: now + 30 * DAY,
+          purchaseToken: JWS,
+        },
+      ],
+      availablePurchases: [
+        {
+          id: 'tx-1',
+          productId: 'pro.monthly',
+          transactionId: 'tx-1',
+          expirationDateIOS: now + 30 * DAY,
+          purchaseToken: JWS,
+        },
+      ],
+    });
+
+    const result = restored(await runRestore(makeDeps({ iap, now })));
+
+    expect(result.purchases).toHaveLength(2);
+    expect(result.proofs).toEqual([
+      {
+        platform: 'ios',
+        productId: 'pro.monthly',
+        transactionId: 'tx-1',
+        signedTransaction: JWS,
+        purchaseToken: null,
+      },
+    ]);
+  });
+
+  test('carries the Play token on Android', async () => {
+    const iap = createFakeIapPort({
+      activeSubscriptions: [
+        { productId: 'pro.monthly', isActive: true, purchaseToken: 'token-1' },
+      ],
+    });
+
+    const result = restored(
+      await runRestore(makeDeps({ iap, platform: androidPlatform }))
+    );
+
+    expect(result.proofs).toHaveLength(1);
+    expect(result.proofs[0].purchaseToken).toBe('token-1');
+    expect(result.proofs[0].signedTransaction).toBeNull();
+  });
+
+  test('a row with no token still restores, with no proof for it', async () => {
+    const iap = createFakeIapPort({
+      activeSubscriptions: [
+        {
+          productId: 'pro.monthly',
+          isActive: true,
+          expirationDateIOS: 1_700_000_000_000 + 30 * DAY,
+        },
+      ],
+    });
+
+    const result = restored(await runRestore(makeDeps({ iap })));
+
+    expect(result.entitlement.status).toBe('entitled');
+    expect(result.proofs).toEqual([]);
+  });
+
+  test('no proof for a row that grants nothing', async () => {
+    const now = 1_700_000_000_000;
+    const iap = createFakeIapPort({
+      activeSubscriptions: [
+        {
+          productId: 'pro.monthly',
+          isActive: true,
+          expirationDateIOS: now + 30 * DAY,
+          purchaseToken: JWS,
+        },
+      ],
+      availablePurchases: [
+        {
+          productId: 'pro.yearly',
+          transactionId: 'tx-lapsed',
+          expirationDateIOS: now - 30 * DAY,
+          purchaseToken: 'lapsed-jws',
+        },
+      ],
+    });
+
+    const result = restored(await runRestore(makeDeps({ iap, now })));
+
+    expect(result.proofs.map((p) => p.signedTransaction)).toEqual([JWS]);
+  });
+});

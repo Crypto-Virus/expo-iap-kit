@@ -1,7 +1,7 @@
 import type { IapPort, LoggerPort, PlatformPort } from './ports';
 import type { RawPurchase } from './types';
 
-function nonEmpty(raw: unknown): string | null {
+export function nonEmpty(raw: unknown): string | null {
   return typeof raw === 'string' && raw.length > 0 ? raw : null;
 }
 

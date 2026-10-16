@@ -287,13 +287,30 @@ describe('a store-delivered purchase', () => {
     expect(core.getEntitlement().source).toBe('purchase');
     expect(seen.map((e) => e.status)).toEqual(['entitled']);
     expect(outcomes).toEqual([
-      { status: 'purchased', productId: PRODUCT, purchase: askToBuy },
+      { status: 'purchased', productId: PRODUCT, purchase: askToBuy, proof: null },
     ]);
     expect(iap.calls.finishTransaction).toBe(1);
     expect(
       (iap.args.finishTransaction[0] as { purchase: RawPurchase }).purchase.id
     ).toBe('tx-ask-to-buy');
     expect(persistedStatus(storage)).toBe('entitled');
+  });
+
+  test('reports the StoreKit JWS it arrived with as proof', async () => {
+    const { core, iap } = setup();
+    await core.connect();
+
+    const outcomes: unknown[] = [];
+    core.onPurchaseEvent((outcome) => outcomes.push(outcome));
+
+    iap.emitPurchase({ ...askToBuy, purchaseToken: 'signed-jws' });
+    await flush();
+
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatchObject({
+      status: 'purchased',
+      proof: { platform: 'ios', signedTransaction: 'signed-jws' },
+    });
   });
 
   test('entitles without finishing when deferFinish is set', async () => {

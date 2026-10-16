@@ -286,3 +286,46 @@ describe('purchaseRequestFor', () => {
     expect(apple.andDangerouslyFinishTransactionAutomatically).toBe(false);
   });
 });
+
+describe('runPurchase — proof', () => {
+  test('a settled iOS purchase carries its StoreKit JWS', async () => {
+    const jws = 'eyJhbGciOiJFUzI1NiJ9.payload.signature';
+    const h = setup({ purchase: { ...settledIos, purchaseToken: jws } });
+
+    const outcome = asPurchased(await runPurchase(h.deps, PRODUCT));
+
+    expect(outcome.proof).toEqual({
+      platform: 'ios',
+      productId: PRODUCT,
+      transactionId: 'txn-1001',
+      signedTransaction: jws,
+      purchaseToken: null,
+    });
+  });
+
+  test('a settled Android purchase carries its Play token', async () => {
+    const h = setup(
+      {
+        purchase: {
+          productId: PRODUCT,
+          purchaseToken: 'play-token-1',
+          purchaseState: 'purchased',
+        },
+      },
+      { platform: androidPlatform }
+    );
+
+    const outcome = asPurchased(await runPurchase(h.deps, PRODUCT));
+
+    expect(outcome.proof?.platform).toBe('android');
+    expect(outcome.proof?.purchaseToken).toBe('play-token-1');
+  });
+
+  test('a purchase with no token is still purchased, with a null proof', async () => {
+    const h = setup({ purchase: settledIos });
+
+    const outcome = asPurchased(await runPurchase(h.deps, PRODUCT));
+
+    expect(outcome.proof).toBeNull();
+  });
+});

@@ -1,6 +1,7 @@
 import { classifyStoreError } from './errors';
 import type { Finisher } from './finish';
 import type { IapPort, LoggerPort, PlatformPort } from './ports';
+import { purchaseProof } from './proof';
 import type { PurchaseOutcome, RawPurchase } from './types';
 
 export interface PurchaseDeps {
@@ -98,5 +99,10 @@ export async function runPurchase(
     deps.logger.warn('[iap] finishing a settled purchase failed', error);
   }
 
-  return { status: 'purchased', productId, purchase: settled };
+  return {
+    status: 'purchased',
+    productId,
+    purchase: settled,
+    proof: purchaseProof(settled, deps.platform),
+  };
 }

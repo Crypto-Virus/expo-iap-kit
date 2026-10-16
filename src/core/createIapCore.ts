@@ -11,6 +11,7 @@ import {
 import { attempt, classifyStoreError, isUnavailableCode } from './errors';
 import { createFinisher, type Finisher } from './finish';
 import { fallbackResult, runFetchProducts } from './products';
+import { purchaseProof } from './proof';
 import { runPurchase } from './purchase';
 import { runRestore } from './restore';
 import {
@@ -172,6 +173,7 @@ export function createIapCore(config: IapCoreConfig): IapCore {
             status: 'purchased',
             productId: typeof purchase.productId === 'string' ? purchase.productId : '',
             purchase,
+            proof: purchaseProof(purchase, config.platform),
           });
         } else {
           logger.warn('[iap] a replayed transaction granted nothing; acknowledging it');
