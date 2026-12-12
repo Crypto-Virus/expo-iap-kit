@@ -1,6 +1,6 @@
-import type { Fetch } from './ports';
-import { str } from './rows';
-import type { Entitlement, StoreName } from './types';
+import type { Fetch, RawRow } from './ports';
+import { bool, str } from './rows';
+import type { Entitlement, OneTimePurchase, RestoreItem, RestoreOutcome, StoreName } from './types';
 
 /** Every RevenuRat call ends in one of these; none throws. */
 export type ServerAnswer =
@@ -13,6 +13,7 @@ export type ServerAnswer =
   | { kind: 'none'; reason: string };
 
 const TIMEOUT_MS = 10_000;
+const OUTCOMES = new Set<RestoreOutcome>(['claimed', 'refreshed', 'transferred', 'owned_elsewhere', 'cooldown', 'refused', 'invalid']);
 
 /** Contract §9: everything else (401, 429, 5xx, `503 product_not_configured`) is fixed server-side and then succeeds. */
 const REFUSALS: Record<number, string[]> = {
@@ -87,8 +88,6 @@ export function createTransport(opts: { fetch: Fetch; apiKey: string; baseUrl: s
   };
 }
 
-export type Transport = ReturnType<typeof createTransport>;
-
 /** RevenuRat's `entitlements` map in the kit's spelling; fields it doesn't name are ignored. */
 export function readEntitlements(body: Record<string, unknown>): Record<string, Entitlement> {
   const out: Record<string, Entitlement> = {};
@@ -104,10 +103,26 @@ export function readEntitlements(body: Record<string, unknown>): Record<string, 
       productId: str(raw.product_id) ?? '',
       store: store === 'play_store' || store === 'manual' ? store : 'app_store',
       environment: env === 'Sandbox' || env === 'Production' ? env : null,
-      willRenew: typeof raw.will_renew === 'boolean' ? raw.will_renew : null,
+      willRenew: bool(raw.will_renew),
       grace: raw.grace === true,
     };
   }
   return out;
 }
 
+/** Restore `results`, in request order (the order is the join: `pk_` answers carry no transaction ids). */
+export function readResults(body: Record<string, unknown>): RestoreItem[] {
+  const results = Array.isArray(body.results) ? (body.results as RawRow[]) : [];
+  return results.flatMap((r) => {
+    const productId = str(r?.product_id);
+    const outcome = r?.outcome as RestoreOutcome;
+    if (!productId || !OUTCOMES.has(outcome)) return [];
+    const until = str(r.cooldown_until);
+    return [{ productId, outcome, ...(until && { cooldownUntil: until }) }];
+  });
+}
+
+/** The receipt answer's `purchase` (one-time products only). */
+export function readPurchase(body: Record<string, unknown>): OneTimePurchase | undefined {
+  return body.purchase && typeof body.purchase === 'object' ? (body.purchase as OneTimePurchase) : undefined;
+}

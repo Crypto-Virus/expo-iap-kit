@@ -20,6 +20,10 @@ export function num(raw: unknown): number | null {
   return null;
 }
 
+export function bool(raw: unknown): boolean | null {
+  return typeof raw === 'boolean' ? raw : null;
+}
+
 export function isoOrNull(ms: unknown): string | null {
   const n = num(ms);
   return n === null ? null : new Date(n).toISOString();

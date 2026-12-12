@@ -44,10 +44,7 @@ export function configure(config: PurchasesConfig): Purchases {
         previous = next;
       });
     },
-    openUrl: (url) => Linking.openURL(url).then(
-      () => true,
-      () => false
-    ),
+    openUrl: (url) => Linking.openURL(url).then(() => true, () => false),
     packageName: Constants.expoConfig?.android?.package ?? null,
     logger: { warn: (message, error) => console.warn(message, error ?? '') },
   });

@@ -1,6 +1,6 @@
-import type { Logger, RawRow } from './ports';
+import type { RawRow } from './ports';
 import type { StoreTxn } from './rows';
-import type { ProductType, StoragePort } from './types';
+import type { ProductType } from './types';
 
 export interface QueueEntry {
   key: string;
@@ -27,43 +27,24 @@ export interface QueueEntry {
  * Unsent purchases, one storage slot, written before the first submit. No size
  * or age cap: dropping an entry loses a paid purchase.
  */
-export function createQueue(storage: StoragePort, storageKey: string, logger: Logger) {
+export function createQueue(write: (json: string) => Promise<void>) {
   const entries = new Map<string, QueueEntry>();
-  let writing: Promise<void> = Promise.resolve();
 
   return {
-    async load(): Promise<void> {
-      try {
-        const raw = await storage.getItem(storageKey);
-        for (const entry of raw ? (JSON.parse(raw) as QueueEntry[]) : []) entries.set(entry.key, entry);
-      } catch (error) {
-        logger.warn('[iap] the purchase queue could not be read', error);
-      }
+    load(saved: unknown): void {
+      if (Array.isArray(saved)) for (const entry of saved as QueueEntry[]) if (entry?.key) entries.set(entry.key, entry);
     },
     get: (key: string) => entries.get(key),
     all: () => [...entries.values()],
     /** Upserted by key: a second delivery keeps the first entry (and its account), with the newest store row and proof. */
-    put(entry: QueueEntry): QueueEntry {
+    put(entry: QueueEntry): void {
       const existing = entries.get(entry.key);
-      if (existing) {
-        existing.raw = entry.raw;
-        existing.proof = entry.proof;
-        existing.account ??= entry.account;
-        return existing;
-      }
-      entries.set(entry.key, entry);
-      return entry;
+      if (!existing) return void entries.set(entry.key, entry);
+      existing.raw = entry.raw;
+      existing.proof = entry.proof;
+      existing.account ??= entry.account;
     },
     delete: (key: string) => void entries.delete(key),
-    /** Writes in call order, so a late write never restores a deleted entry. */
-    save(): Promise<void> {
-      const snapshot = JSON.stringify([...entries.values()]);
-      writing = writing
-        .then(() => storage.setItem(storageKey, snapshot))
-        .catch((error) => logger.warn('[iap] the purchase queue could not be written', error));
-      return writing;
-    },
+    save: () => write(JSON.stringify([...entries.values()])),
   };
 }
-
-export type Queue = ReturnType<typeof createQueue>;

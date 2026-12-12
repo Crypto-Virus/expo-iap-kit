@@ -1,5 +1,4 @@
-import type { Fetch, PurchasesDeps, RawRow, StorePort } from '../core/ports';
-import { memoryStorage } from '../core/ports';
+import { memoryStorage, type Fetch, type PurchasesDeps, type RawRow, type StorePort } from '../core/ports';
 import type { ProductType, StoragePort } from '../core/types';
 
 /**
@@ -53,7 +52,6 @@ export interface FakeStore extends StorePort {
   requests: unknown[];
   /** What the next `requestPurchase` does; default: settle the stamped transaction on the promise. */
   onRequest: (request: unknown) => Promise<RawRow[]>;
-  syncs: number;
   emit(row: RawRow): void;
   emitError(error: unknown): void;
 }
@@ -67,7 +65,6 @@ export function createFakeStore(os: 'ios' | 'android', products: RawRow[] = []):
     unfinished: [],
     finished: [],
     requests: [],
-    syncs: 0,
     onRequest: async (request) => [purchaseFor(os, request)],
     emit: (row) => updated.forEach((fn) => fn(row)),
     emitError: (e) => errors.forEach((fn) => fn(e)),
@@ -83,7 +80,7 @@ export function createFakeStore(os: 'ios' | 'android', products: RawRow[] = []):
     },
     getAvailablePurchases: async () => fake.owned,
     getUnfinishedIOS: async () => fake.unfinished,
-    syncIOS: async () => void (fake.syncs += 1),
+    syncIOS: async () => {},
     isEligibleForIntroOfferIOS: async () => true,
     onPurchaseUpdated: (fn) => {
       updated.add(fn);
@@ -215,14 +212,13 @@ export function createFakeRevenuRat(opts: {
 export interface TestDeps extends PurchasesDeps {
   /** Simulate background → active. */
   foreground(): void;
-  opened: string[];
   clock: { now: number };
 }
 
 export function testDeps(opts: { os: 'ios' | 'android'; store: StorePort | null; fetch?: Fetch; storage?: StoragePort; now?: number }): TestDeps {
   const foregrounds: (() => void)[] = [];
   const clock = { now: opts.now ?? 1_700_000_000_000 };
-  const deps: TestDeps = {
+  return {
     store: opts.store,
     os: opts.os,
     storage: opts.storage ?? memoryStorage(),
@@ -231,15 +227,10 @@ export function testDeps(opts: { os: 'ios' | 'android'; store: StorePort | null;
     // Retries and the 30 s settle wait run instantly.
     sleep: () => Promise.resolve(),
     onForeground: (fn) => void foregrounds.push(fn),
-    openUrl: async (url) => {
-      deps.opened.push(url);
-      return true;
-    },
+    openUrl: async () => true,
     packageName: 'app.example',
     logger: { warn: () => {} },
     foreground: () => foregrounds.forEach((fn) => fn()),
-    opened: [],
     clock,
   };
-  return deps;
 }

@@ -1,9 +1,9 @@
-import { classifyStoreError, isUnavailable } from './errors';
+import { classifyStoreError } from './errors';
 import { fallbackProduct, playOffer, subscriptionGroupOf, toProduct } from './products';
 import type { PurchasesDeps, RawRow, StorePort } from './ports';
 import { createQueue, type QueueEntry } from './queue';
-import { createTransport, readEntitlements, type ServerAnswer } from './revenurat';
-import { asAccountId, isoOrNull, newestFirst, num, readTxn, str, type StoreTxn } from './rows';
+import { createTransport, readEntitlements, readPurchase, readResults, type ServerAnswer } from './revenurat';
+import { asAccountId, bool, isoOrNull, newestFirst, num, readTxn, str, type StoreTxn } from './rows';
 import type {
   AnalyticsProps,
   Entitlement,
@@ -18,7 +18,6 @@ import type {
   Purchases,
   PurchasesConfig,
   RestoreItem,
-  RestoreOutcome,
   RestoreResult,
   State,
   StoreName,
@@ -36,7 +35,6 @@ const MAX_PROOFS = 100;
 const KEYS = { cache: 'expo-iap-kit.v1.cache', queue: 'expo-iap-kit.v1.queue', reported: 'expo-iap-kit.v1.reported' };
 /** Device-only mode keys its cache by the device: the store account owns its purchases, not the app account. */
 const DEVICE = 'device';
-const OUTCOMES = new Set<RestoreOutcome>(['claimed', 'refreshed', 'transferred', 'owned_elsewhere', 'cooldown', 'refused', 'invalid']);
 
 type Offer = 'trial' | 'discount' | 'base' | 'none';
 type Via = PurchaseEvent['via'];
@@ -63,7 +61,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   const store = config.enabled === false ? null : deps.store;
   const products = new Map<string, ProductConfig>(config.products.map((p) => [p.id, p]));
   const transport = device ? null : createTransport({ fetch: deps.fetch, apiKey: config.apiKey!, baseUrl: config.baseUrl! });
-  const queue = createQueue(storage, KEYS.queue, logger);
+  const queue = createQueue((json) => persist(() => storage.setItem(KEYS.queue, json)));
 
   /** `undefined` until the first `setAccount`. */
   let account: string | null | undefined;
@@ -101,7 +99,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     return p;
   }
 
-  /** Storage writes in call order, so a cache delete can't be overtaken by an older write. */
+  /** Storage writes in call order: a cache delete or queue removal can't be overtaken by an older write. */
   function persist(op: () => Promise<void>): Promise<void> {
     writes = writes.then(op).catch((error) => logger.warn('[iap] storage write failed', error));
     return writes;
@@ -114,6 +112,17 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     } catch (error) {
       logger.warn('[iap] storage read failed', error);
       return null;
+    }
+  }
+
+  /** Listeners are the app's: one that throws must not stop the others. */
+  function notify<T>(fns: Set<(value: T) => void>, value: T): void {
+    for (const fn of fns) {
+      try {
+        fn(value);
+      } catch (error) {
+        logger.warn('[iap] a listener threw', error);
+      }
     }
   }
 
@@ -150,13 +159,20 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     try {
       return { ok: true, value: await fn(store) };
     } catch (error) {
-      if (isUnavailable(error)) connecting = null;
+      const c = classifyStoreError(error);
+      if (c.kind === 'failed' && c.error === 'store_unavailable') connecting = null;
       return { ok: false, error };
     }
   }
 
   const ours = (rows: RawRow[]): StoreTxn[] =>
     rows.map((row) => readTxn(row, os)).filter((t): t is StoreTxn => t !== null && products.has(t.productId));
+
+  /** The store's purchases of our products (iOS currentEntitlements, Play queryPurchases); null when it didn't answer. */
+  async function storePurchases(): Promise<StoreTxn[] | null> {
+    const r = await call((s) => s.getAvailablePurchases());
+    return r.ok ? ours(r.value) : null;
+  }
 
   const grantable = (t: StoreTxn) =>
     !t.pending && t.raw.isSuspendedAndroid !== true && (t.raw.purchaseState ?? 'purchased') === 'purchased';
@@ -173,7 +189,6 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   /** What a store row grants by itself: device-only mode, the store fallback, a queued purchase. */
   function localGrant(t: { productId: string; store: StoreName; raw: RawRow }): Entitlement {
     const renewal = (t.raw.renewalInfoIOS ?? null) as RawRow | null;
-    const bool = (v: unknown) => (typeof v === 'boolean' ? v : null);
     const env = str(t.raw.environmentIOS);
     const graceUntil = num(renewal?.gracePeriodExpirationDate);
     return {
@@ -271,13 +286,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     if (before.status !== next.status || activeNames(before) !== activeNames(next)) {
       emit('iap_entitlement_changed', { status: next.status, entitlements: activeNames(next), source: next.source });
     }
-    for (const fn of changeFns) {
-      try {
-        fn(next);
-      } catch (error) {
-        logger.warn('[iap] an onChange listener threw', error);
-      }
-    }
+    notify(changeFns, next);
   }
 
   function writeCache(): void {
@@ -320,14 +329,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     reported = [...reported, t.key].slice(-REPORTED_CAP);
     const snapshot = JSON.stringify(reported);
     void persist(() => storage.setItem(KEYS.reported, snapshot));
-    const event: PurchaseEvent = { accountId, productId: t.productId, productType: t.type, store: t.store, environment, ...(purchase && { purchase }), via };
-    for (const fn of purchaseFns) {
-      try {
-        fn(event);
-      } catch (error) {
-        logger.warn('[iap] an onPurchase listener threw', error);
-      }
-    }
+    notify(purchaseFns, { accountId, productId: t.productId, productType: t.type, store: t.store, environment, ...(purchase && { purchase }), via });
     const product = storeProducts.get(t.productId)?.product;
     emit('iap_purchase_completed', {
       product_id: t.productId,
@@ -364,17 +366,13 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   async function finishEntry(entry: QueueEntry): Promise<void> {
     // Play: RevenuRat acknowledges server-side; a refused purchase is left for Play to refund.
     const finish = entry.store === 'app_store' || (entry.done === 'recorded' && entry.type === 'consumable');
-    if (finish) {
-      const r = await call((s) => s.finishTransaction(entry.raw, entry.type === 'consumable'));
-      if (!r.ok) {
-        logger.warn('[iap] finishing a recorded purchase failed; retried on the next flush', r.error);
-        await queue.save();
-        recompute();
-        return;
-      }
+    const r = finish ? await call((s) => s.finishTransaction(entry.raw, entry.type === 'consumable')) : null;
+    if (r && !r.ok) {
+      logger.warn('[iap] finishing a recorded purchase failed; retried on the next flush', r.error);
+    } else {
+      queue.delete(entry.key);
+      settled.add(entry.key);
     }
-    queue.delete(entry.key);
-    settled.add(entry.key);
     await queue.save();
     recompute();
   }
@@ -399,8 +397,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     }
     applyServer(ans.body, s, e);
     entry.done = 'recorded';
-    const purchase = ans.body.purchase && typeof ans.body.purchase === 'object' ? (ans.body.purchase as OneTimePurchase) : undefined;
-    report(entry, acct, str(ans.body.environment), purchase, via, offer);
+    report(entry, acct, str(ans.body.environment), readPurchase(ans.body), via, offer);
     await finishEntry(entry);
     return { kind: 'recorded', body: ans.body };
   }
@@ -479,7 +476,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   function resultOf(productId: string, a: Attempt): PurchaseResult {
     switch (a.kind) {
       case 'recorded': {
-        const purchase = a.body.purchase && typeof a.body.purchase === 'object' ? (a.body.purchase as OneTimePurchase) : undefined;
+        const purchase = readPurchase(a.body);
         return {
           status: 'purchased',
           productId,
@@ -521,12 +518,9 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
    * grant only once the store answered a product fetch this foreground: offline,
    * StoreKit and Play answer from a stale copy where a renewed subscription reads lapsed.
    */
-  async function deviceRefresh(rows?: StoreTxn[]): Promise<boolean> {
-    if (!rows) {
-      const r = await call((s) => s.getAvailablePurchases());
-      if (!r.ok) return false;
-      rows = ours(r.value);
-    }
+  async function deviceRefresh(given?: StoreTxn[]): Promise<void> {
+    const rows = given ?? (await storePurchases());
+    if (!rows) return;
     const fresh = grants(rows.filter(grantable));
     const cached = answer?.entitlements ?? {};
     const lowers = Object.entries(cached).some(([name, e]) => e.active && !fresh[name]?.active);
@@ -535,52 +529,32 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     answer = { entitlements, source: 'store', checkedAt: deps.now() };
     writeCache();
     recompute();
-    return true;
   }
 
   // ── RevenuRat refresh and restore ──
 
   async function refresh(): Promise<boolean> {
     if (device || !account) return false;
-    const acct = account;
     const e = epoch;
     const s = ++seq;
-    const ans = await transport!.subscriber(acct);
+    const ans = await transport!.subscriber(account);
     if (ans.kind === 'ok') {
       applyServer(ans.body, s, e);
       return true;
     }
-    if (store) {
-      const r = await call((st) => st.getAvailablePurchases());
-      if (r.ok) storeRows = ours(r.value);
-    }
+    storeRows = (await storePurchases()) ?? storeRows;
     unreachable();
     return false;
   }
 
   async function ownedRows(mode: 'auto' | 'explicit'): Promise<StoreTxn[] | null> {
-    const query = async () => {
-      const r = await call((s) => s.getAvailablePurchases());
-      return r.ok ? ours(r.value) : null;
-    };
-    const rows = await query();
+    const rows = await storePurchases();
     // AppStore.sync() may ask for the Apple ID password: only on a tap, and only when the device shows nothing.
     if (rows && rows.length === 0 && mode === 'explicit' && os === 'ios' && store?.syncIOS) {
       await call((s) => s.syncIOS!());
-      return query();
+      return storePurchases();
     }
     return rows;
-  }
-
-  function readResults(body: Record<string, unknown>): RestoreItem[] {
-    const results = Array.isArray(body.results) ? (body.results as RawRow[]) : [];
-    return results.flatMap((r) => {
-      const productId = str(r?.product_id);
-      const outcome = r?.outcome as RestoreOutcome;
-      if (!productId || !OUTCOMES.has(outcome)) return [];
-      const until = str(r.cooldown_until);
-      return [{ productId, outcome, ...(until && { cooldownUntil: until }) }];
-    });
   }
 
   async function runRestore(mode: 'auto' | 'explicit'): Promise<RestoreResult> {
@@ -596,11 +570,9 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     };
     const acct = account;
     if (!device && !acct) return failed('no_account');
-    if (!store) {
-      // A build that stops selling still reads RevenuRat, so subscribers keep access.
-      await refresh();
-      return failed('store_unavailable');
-    }
+    const explicit = mode === 'explicit';
+    if (explicit && (purchasing || explicitRestoring)) return failed('busy');
+    if (explicit) explicitRestoring = true;
     restoring += 1;
     try {
       const rows = await ownedRows(mode);
@@ -611,6 +583,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
         return ok(owned.map((productId) => ({ productId, outcome: 'refreshed' })), state.entitlements);
       }
       if (!rows) {
+        // The stub or an offline store still reads RevenuRat, so subscribers keep access.
         await refresh();
         return failed('store_unavailable');
       }
@@ -642,6 +615,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
       return ok(items, readEntitlements(ans.body));
     } finally {
       restoring -= 1;
+      if (explicit) explicitRestoring = false;
     }
   }
 
@@ -713,10 +687,10 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     if (!chosen) return 'product_unavailable';
     google.subscriptionOffers = [{ sku: cfg.id, offerToken: chosen.token }];
     // Another of this app's subscriptions active on this Play account: replace it, or Play bills both.
-    const owned = await call((s) => s.getAvailablePurchases());
-    if (!owned.ok) return 'store_unavailable';
+    const owned = await storePurchases();
+    if (!owned) return 'store_unavailable';
     const current = newestFirst(
-      ours(owned.value).filter((t) => grantable(t) && t.productId !== cfg.id && products.get(t.productId)?.type === 'auto_renewable')
+      owned.filter((t) => grantable(t) && t.productId !== cfg.id && products.get(t.productId)?.type === 'auto_renewable')
     )[0];
     if (current) {
       google.purchaseToken = current.proof;
@@ -860,7 +834,8 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   });
 
   const ready = (async () => {
-    const [slot, keys] = await Promise.all([read(KEYS.cache), read(KEYS.reported), queue.load()]);
+    const [slot, keys, saved] = await Promise.all([read(KEYS.cache), read(KEYS.reported), read(KEYS.queue)]);
+    queue.load(saved);
     if (Array.isArray(keys)) reported = keys.filter((k): k is string => typeof k === 'string');
     const s = slot as { accountId?: unknown; entitlements?: unknown; savedAt?: unknown } | null;
     if (s && typeof s.accountId === 'string' && s.entitlements && typeof s.entitlements === 'object') {
@@ -906,7 +881,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
         await ready;
         productsAnswered = false;
         if (device) {
-          if (store && !purchasing && restoring === 0) await deviceRefresh();
+          if (!purchasing && restoring === 0) await deviceRefresh();
           return;
         }
         await flush();
@@ -957,18 +932,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
 
     async restore({ mode }) {
       await ready;
-      if (mode === 'auto') return runRestore('auto');
-      if (!device && !account) return runRestore('explicit');
-      if (purchasing || explicitRestoring) {
-        emit('iap_restore', { mode, status: 'failed', items: 0, error: 'busy' });
-        return { status: 'failed', error: 'busy' };
-      }
-      explicitRestoring = true;
-      try {
-        return await runRestore('explicit');
-      } finally {
-        explicitRestoring = false;
-      }
+      return runRestore(mode);
     },
 
     getState: () => state,

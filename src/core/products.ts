@@ -34,9 +34,18 @@ function offersOf(product: RawRow): Offer[] {
 }
 
 /** Play lists a base plan as an offer of its own, whose id is the base plan id. */
-export function isBasePlan(offer: Offer): boolean {
+function isBasePlan(offer: Offer): boolean {
   return offer.id === offer.basePlanIdAndroid;
 }
+
+function kindOf(paymentMode: unknown): IntroOffer['kind'] | null {
+  if (paymentMode === 'free-trial') return 'trial';
+  return paymentMode === 'pay-as-you-go' || paymentMode === 'pay-up-front' ? 'discount' : null;
+}
+
+/** A free trial before a paid intro. */
+const bestIntro = (offers: Offer[]) =>
+  offers.find((o) => kindOf(o.paymentMode) === 'trial') ?? offers.find((o) => kindOf(o.paymentMode) === 'discount');
 
 /** The offer's whole length (period × count); a base plan's billing period when `once`. */
 function offerPeriod(offer: Offer, once = false): string | null {
@@ -46,45 +55,30 @@ function offerPeriod(offer: Offer, once = false): string | null {
 }
 
 function asIntro(paymentMode: unknown, period: string | null, displayPrice: unknown): IntroOffer | null {
-  if (!period) return null;
-  if (paymentMode === 'free-trial') return { kind: 'trial', period };
-  if (paymentMode === 'pay-as-you-go' || paymentMode === 'pay-up-front') {
-    const price = str(displayPrice);
-    return { kind: 'discount', period, ...(price && { displayPrice: price }) };
-  }
-  return null;
+  const kind = kindOf(paymentMode);
+  if (!period || !kind) return null;
+  const price = kind === 'discount' ? str(displayPrice) : null;
+  return { kind, period, ...(price && { displayPrice: price }) };
 }
 
-/** What a purchase may start with instead of the regular price: iOS introductory offers, every Play offer but the base plan. */
-function introOffers(product: RawRow, os: 'ios' | 'android'): Offer[] {
-  return offersOf(product).filter((o) => (os === 'android' ? !isBasePlan(o) : o.type === 'introductory'));
-}
-
-const isTrial = (o: Offer) => o.paymentMode === 'free-trial';
-const isDiscount = (o: Offer) => o.paymentMode === 'pay-as-you-go' || o.paymentMode === 'pay-up-front';
-
-export function introOfferOf(product: RawRow, os: 'ios' | 'android'): IntroOffer | null {
-  const offers = introOffers(product, os);
-  const best = offers.find(isTrial) ?? offers.find(isDiscount);
+function introOfferOf(product: RawRow, os: 'ios' | 'android'): IntroOffer | null {
+  // What a purchase may start with: iOS introductory offers, every Play offer but the base plan.
+  const best = bestIntro(offersOf(product).filter((o) => (os === 'android' ? !isBasePlan(o) : o.type === 'introductory')));
   if (best) return asIntro(best.paymentMode, offerPeriod(best), best.displayPrice);
   if (os === 'android') return null;
 
   const info = (product.subscriptionInfoIOS as { introductoryOffer?: Offer | null } | null)?.introductoryOffer;
-  if (info) {
-    const intro = asIntro(info.paymentMode, offerPeriod(info), info.displayPrice);
-    if (intro) return intro;
-  }
   const discounts = Array.isArray(product.discountsIOS) ? (product.discountsIOS as RawRow[]) : [];
   const discount = discounts.find((d) => d?.type === 'introductory');
-  if (discount) {
-    const intro = asIntro(discount.paymentMode, multiply(discount.subscriptionPeriod, discount.numberOfPeriods), discount.localizedPrice ?? discount.price);
-    if (intro) return intro;
-  }
-  // Flat fields: the native layer already folds the period count into the number.
-  return asIntro(
-    product.introductoryPricePaymentModeIOS,
-    isoPeriod(product.introductoryPriceSubscriptionPeriodIOS, product.introductoryPriceNumberOfPeriodsIOS),
-    product.introductoryPriceIOS
+  return (
+    (info ? asIntro(info.paymentMode, offerPeriod(info), info.displayPrice) : null) ??
+    (discount ? asIntro(discount.paymentMode, multiply(discount.subscriptionPeriod, discount.numberOfPeriods), discount.localizedPrice ?? discount.price) : null) ??
+    // Flat fields: the native layer already folds the period count into the number.
+    asIntro(
+      product.introductoryPricePaymentModeIOS,
+      isoPeriod(product.introductoryPriceSubscriptionPeriodIOS, product.introductoryPriceNumberOfPeriodsIOS),
+      product.introductoryPriceIOS
+    )
   );
 }
 
@@ -153,12 +147,11 @@ export function fallbackProduct(config: ProductConfig): Product | null {
  */
 export function playOffer(row: RawRow, offerId?: string): { token: string; kind: 'trial' | 'discount' | 'base' } | null {
   const offers = offersOf(row);
-  const intro = offers.filter((o) => !isBasePlan(o));
   const pick =
     offerId !== undefined
       ? offers.find((o) => o.id === offerId)
-      : intro.find(isTrial) ?? intro.find(isDiscount) ?? offers.find(isBasePlan);
+      : bestIntro(offers.filter((o) => !isBasePlan(o))) ?? offers.find(isBasePlan);
   const token = pick ? str(pick.offerTokenAndroid) : null;
   if (!pick || !token) return null;
-  return { token, kind: isBasePlan(pick) ? 'base' : isTrial(pick) ? 'trial' : 'discount' };
+  return { token, kind: isBasePlan(pick) ? 'base' : kindOf(pick.paymentMode) ?? 'discount' };
 }

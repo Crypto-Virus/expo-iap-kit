@@ -58,9 +58,3 @@ export function classifyStoreError(error: unknown): StoreErrorClass {
   }
   return { kind: 'failed', error: 'unknown', storeCode: code };
 }
-
-/** True when the connection itself should be rebuilt on the next call. */
-export function isUnavailable(error: unknown): boolean {
-  const c = classifyStoreError(error);
-  return c.kind === 'failed' && c.error === 'store_unavailable';
-}

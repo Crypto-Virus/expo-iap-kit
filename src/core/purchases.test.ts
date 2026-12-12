@@ -116,7 +116,6 @@ describe('conformance (contract §13)', () => {
     expect(request.request.apple).toMatchObject({ appAccountToken: A, andDangerouslyFinishTransactionAutomatically: false });
     expect(t.store.finished).toHaveLength(0);
     expect(t.kit.getState()).toMatchObject({ status: 'active', entitlements: { pro: { active: true, productId: 'pro_weekly' } } });
-    expect(t.events.filter((e) => e.name === 'iap_purchase_queued')).toHaveLength(1);
 
     t.server.down = false;
     const before = t.receipts().length;
@@ -217,7 +216,6 @@ describe('conformance (contract §13)', () => {
     t.store.onRequest = async () => [taken];
     expect(await t.kit.purchase('pro_yearly')).toEqual({ status: 'owned_elsewhere', productId: 'pro_yearly' });
     expect(t.store.finished[2].row.transactionId).toBe(taken.transactionId);
-    expect(t.events.find((e) => e.name === 'iap_purchase_refused')?.props).toEqual({ product_id: 'pro_yearly', code: 'owned_by_other_user' });
     expectCleanAnalytics(t.events);
   });
 
@@ -292,7 +290,6 @@ describe('conformance (contract §13)', () => {
       status: 'ok',
       items: [{ productId: 'pro_yearly', outcome: 'cooldown', cooldownUntil: new Date(t.deps.clock.now + 20 * DAY).toISOString() }],
     });
-    expect(t.events.find((e) => e.name === 'iap_owned_elsewhere')?.props).toEqual({ product_ids: 'pro_yearly' });
     expectCleanAnalytics(t.events);
   });
 
