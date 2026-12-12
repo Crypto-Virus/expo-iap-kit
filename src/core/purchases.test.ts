@@ -365,6 +365,98 @@ describe('money paths', () => {
     expect(t.purchases).toHaveLength(2);
   });
 
+  /** A's weekly on this Apple ID: a plan change joins A's chain, so the store charges and RevenuRat answers 409. */
+  function heldByA(t: ReturnType<typeof setup>) {
+    const weekly = appleTxn('pro_weekly', { appAccountToken: A });
+    t.server.grant(weekly, A);
+    t.store.owned = [weekly];
+    t.server.receiptReply = () => ({ status: 409, body: { error: 'owned', code: 'owned_by_other_user' } });
+  }
+
+  test("a plan change is not charged while setAccount's auto restore is still in flight: purchase() restores first", async () => {
+    const t = setup('ios');
+    heldByA(t);
+    let release!: () => void;
+    let started!: () => void;
+    const inFlight = new Promise<void>((resolve) => (started = resolve));
+    t.ctx.release = new Promise((resolve) => (release = resolve));
+    let held = false;
+    t.ctx.hold = (url) => url.endsWith('/restore') && !held && ((held = true), started(), true);
+
+    const switched = t.kit.setAccount(B);
+    await inFlight;
+    expect(await t.kit.purchase('pro_yearly')).toEqual({ status: 'owned_elsewhere', productId: 'pro_yearly' });
+    expect(t.store.requests).toHaveLength(0);
+
+    release();
+    await switched;
+    await t.kit.idle();
+    expect(t.kit.getState()).toMatchObject({ accountId: B, status: 'inactive', ownedElsewhere: ['pro_weekly'] });
+  });
+
+  test('a plan change is not charged after the auto restore failed: foregrounds never restore, purchase() does', async () => {
+    const t = setup('ios');
+    heldByA(t);
+    t.ctx.fail = (url) => url.endsWith('/restore'); // a RevenuRat blip at launch
+    await t.kit.setAccount(B);
+    await t.kit.idle();
+    expect(t.kit.getState().ownedElsewhere).toEqual([]);
+
+    t.ctx.fail = null;
+    t.deps.clock.now += 6 * 60 * 1000;
+    t.deps.foreground();
+    await t.kit.idle();
+    expect(await t.kit.purchase('pro_yearly')).toEqual({ status: 'owned_elsewhere', productId: 'pro_yearly' });
+    expect(t.store.requests).toHaveLength(0);
+    expect(t.kit.getState().ownedElsewhere).toEqual(['pro_weekly']);
+  });
+
+  test("a restore started for A never lands on B, even when the switch comes during its store query", async () => {
+    const t = setup('ios');
+    heldByA(t);
+    let release!: () => void;
+    let started!: () => void;
+    const inQuery = new Promise<void>((resolve) => (started = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let held = false;
+    t.store.getAvailablePurchases = async () => {
+      if (!held) {
+        held = true;
+        started();
+        await gate;
+      }
+      return t.store.owned;
+    };
+
+    const first = t.kit.setAccount(A);
+    await inQuery;
+    await t.kit.setAccount(B);
+    release();
+    await first;
+    await t.kit.idle();
+    // A's answer (A's Pro, nothing owned elsewhere) is not B's.
+    expect(t.kit.getState()).toMatchObject({ accountId: B, status: 'inactive', entitlements: {}, ownedElsewhere: ['pro_weekly'] });
+    expect(JSON.parse((await t.deps.storage.getItem('expo-iap-kit.v1.cache'))!).entitlements).toEqual({});
+    expect(await t.kit.purchase('pro_yearly')).toEqual({ status: 'owned_elsewhere', productId: 'pro_yearly' });
+    expect(t.store.requests).toHaveLength(0);
+  });
+
+  test('a 409 for this account arms the guard: the next plan is not charged too', async () => {
+    const t = setup('ios');
+    await t.kit.setAccount(B);
+    await t.kit.idle();
+    // A's lapsed subscription: the store shows nothing to restore, and resubscribing joins A's chain.
+    t.server.receiptReply = () => ({ status: 409, body: { error: 'owned', code: 'owned_by_other_user' } });
+    expect(await t.kit.purchase('pro_weekly')).toEqual({ status: 'owned_elsewhere', productId: 'pro_weekly' });
+    expect(t.kit.getState().ownedElsewhere).toEqual(['pro_weekly']);
+    expect(await t.kit.purchase('pro_yearly')).toEqual({ status: 'owned_elsewhere', productId: 'pro_yearly' });
+    expect(t.store.requests).toHaveLength(1);
+
+    // A consumable another account's stamp refused can't move: nothing to offer.
+    expect(await t.kit.purchase('gems_100')).toEqual({ status: 'owned_elsewhere', productId: 'gems_100' });
+    expect(t.kit.getState().ownedElsewhere).toEqual(['pro_weekly']);
+  });
+
   test('Play: a 202 grants nothing; a queued purchase grants only until Google refunds it unacknowledged (3 days)', async () => {
     const t = setup('android');
     await t.kit.setAccount(A);

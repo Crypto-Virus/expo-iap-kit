@@ -74,6 +74,8 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   /** The store's own purchases, for the fallback while RevenuRat is away. */
   let storeRows: StoreTxn[] = [];
   let ownedElsewhere: string[] = [];
+  /** The epoch a restore last answered for: until then `ownedElsewhere` is unknown, not empty. */
+  let restoredEpoch = -1;
   let seq = 0;
   let appliedSeq = 0;
   let lastAnswerAt = 0;
@@ -391,6 +393,11 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     }
     if (ans.kind === 'refused') {
       entry.done = 'refused';
+      // Another account holds it and no restore said so: offer "Use it here", and keep a second plan from
+      // being charged and refused the same way. A consumable can't move.
+      if (ans.status === 409 && e === epoch && entry.type !== 'consumable' && !ownedElsewhere.includes(entry.productId)) {
+        ownedElsewhere = [...ownedElsewhere, entry.productId];
+      }
       emit('iap_purchase_refused', { product_id: entry.productId, code: ans.code });
       await finishEntry(entry);
       return ans;
@@ -568,7 +575,9 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
       emit('iap_restore', { mode, status: 'ok', items: items.length, ...counts });
       return { status: 'ok', items, entitlements };
     };
+    // Taken together: an answer for `acct` must never apply under the epoch of an account set during the store query.
     const acct = account;
+    const e = epoch;
     if (!device && !acct) return failed('no_account');
     const explicit = mode === 'explicit';
     if (explicit && (purchasing || explicitRestoring)) return failed('busy');
@@ -588,13 +597,13 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
         return failed('store_unavailable');
       }
       storeRows = rows;
-      const e = epoch;
       // Unfinished transactions go through the queue, never through restore.
       const proofs = newestFirst(rows.filter((t) => grantable(t) && !queue.get(t.key))).slice(0, MAX_PROOFS);
       if (proofs.length === 0) {
         if (!(await refresh())) return failed('server_unavailable');
         if (e === epoch) {
           ownedElsewhere = [];
+          restoredEpoch = e;
           recompute();
         }
         return ok([], state.entitlements);
@@ -609,6 +618,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
       const items = readResults(ans.body);
       if (e === epoch) {
         ownedElsewhere = [...new Set(items.filter((i) => i.outcome === 'owned_elsewhere').map((i) => i.productId))];
+        restoredEpoch = e;
         recompute();
         if (mode === 'auto' && ownedElsewhere.length > 0) emit('iap_owned_elsewhere', { product_ids: ownedElsewhere.join(',') });
       }
@@ -771,6 +781,9 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
       if (!storeProducts.has(productId)) await getProducts();
       const known = storeProducts.get(productId);
       if (!known) return fail('product_unavailable');
+      // The guard below needs this account's restore answer, which may still be in flight or have failed (offline
+      // launch): ask now, before the store can charge. If RevenuRat doesn't answer, the purchase goes ahead.
+      if (!device && cfg.type === 'auto_renewable' && restoredEpoch !== epoch) await runRestore('auto');
       // The store would change that plan and RevenuRat answer 409 after charging: offer "Use it here" instead.
       if (cfg.type === 'auto_renewable' && ownedElsewhere.some((id) => products.get(id)?.type === 'auto_renewable')) {
         return { status: 'owned_elsewhere', productId };
