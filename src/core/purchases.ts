@@ -12,6 +12,7 @@ import type {
   Product,
   ProductConfig,
   ProductsResult,
+  ProductType,
   PurchaseEvent,
   PurchaseResult,
   Purchases,
@@ -215,8 +216,10 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     if (device && !store) return empty('inactive');
 
     const entitlements: Record<string, Entitlement> = {};
+    // A live RevenuRat answer is the state as is: billing grace keeps `expiresAt` at the lapsed period end.
+    const live = reachable && answer?.source === 'revenurat';
     for (const [name, e] of Object.entries(answer?.entitlements ?? {})) {
-      entitlements[name] = e.active && expired(e, now) ? { ...e, active: false } : e;
+      entitlements[name] = !live && e.active && expired(e, now) ? { ...e, active: false } : e;
     }
     let source: State['source'] = answer?.source ?? 'none';
     const raise = (productId: string, grant: Entitlement, from?: 'store') => {
@@ -230,8 +233,13 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     if (!device) {
       // The store fallback only adds, and only purchases stamped for this account (`owned_elsewhere` covers the rest).
       if (!reachable) for (const t of storeRows) if (t.stamp === account && grantable(t)) raise(t.productId, localGrant(t), 'store');
-      // Charged, not yet recorded: grants until RevenuRat answers for good.
-      for (const e of queue.all()) if (!e.done && e.account === account) raise(e.productId, localGrant(e));
+      // Charged, not yet recorded: grants until RevenuRat answers for good, and on Play only while Google
+      // hasn't refunded it (unacknowledged for 3 days; Play rows carry no expiry).
+      for (const e of queue.all()) {
+        if (e.done || e.pending || e.account !== account) continue;
+        if (e.store === 'play_store' && now >= (num(e.raw.transactionDate) ?? e.firstSeenAt) + GRACE_MS) continue;
+        raise(e.productId, localGrant(e));
+      }
     }
     const active = Object.values(entitlements).filter((e) => e.active);
     return {
@@ -297,8 +305,9 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
 
   // ── onPurchase ──
 
+  /** `t.type` comes from the queue entry: a queued product may have left the config since. */
   function report(
-    t: { key: string; productId: string; store: StoreName; renewal: boolean | null },
+    t: { key: string; productId: string; type: ProductType; store: StoreName; renewal: boolean | null },
     accountId: string | null,
     environment: string | null,
     purchase: OneTimePurchase | undefined,
@@ -311,8 +320,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     reported = [...reported, t.key].slice(-REPORTED_CAP);
     const snapshot = JSON.stringify(reported);
     void persist(() => storage.setItem(KEYS.reported, snapshot));
-    const productType = products.get(t.productId)!.type;
-    const event: PurchaseEvent = { accountId, productId: t.productId, productType, store: t.store, environment, ...(purchase && { purchase }), via };
+    const event: PurchaseEvent = { accountId, productId: t.productId, productType: t.type, store: t.store, environment, ...(purchase && { purchase }), via };
     for (const fn of purchaseFns) {
       try {
         fn(event);
@@ -323,7 +331,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     const product = storeProducts.get(t.productId)?.product;
     emit('iap_purchase_completed', {
       product_id: t.productId,
-      product_type: productType,
+      product_type: t.type,
       store: t.store,
       environment,
       price: product?.price ?? null,
@@ -377,7 +385,12 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
       return ans;
     }
     reachable = true;
-    if (ans.kind === 'pending') return ans;
+    if (ans.kind === 'pending') {
+      entry.pending = true;
+      await queue.save();
+      recompute();
+      return ans;
+    }
     if (ans.kind === 'refused') {
       entry.done = 'refused';
       emit('iap_purchase_refused', { product_id: entry.productId, code: ans.code });
@@ -403,29 +416,34 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     const first = new Promise<Attempt>((resolve) => (resolveFirst = resolve));
     const done = (async (): Promise<Attempt> => {
       let last: Attempt = { kind: 'waiting' };
-      for (let i = 0; i <= RETRY_MS.length; i++) {
-        if (i > 0) await deps.sleep(RETRY_MS[i - 1]);
-        const entry = queue.get(key);
-        if (!entry) break;
-        if (entry.done) {
-          await finishEntry(entry);
-          last = entry.done === 'recorded' ? { kind: 'recorded', body: {} } : { kind: 'refused', status: 0, code: 'refused' };
-          break;
+      try {
+        for (let i = 0; i <= RETRY_MS.length; i++) {
+          if (i > 0) await deps.sleep(RETRY_MS[i - 1]);
+          const entry = queue.get(key);
+          if (!entry) break;
+          if (entry.done) {
+            await finishEntry(entry);
+            last = entry.done === 'recorded' ? { kind: 'recorded', body: {} } : { kind: 'refused', status: 0, code: 'refused' };
+            break;
+          }
+          // The purchase belongs to its stamp (D2), else the account it was delivered under, else the current one.
+          const acct = entry.account ?? account ?? null;
+          if (!acct) break;
+          entry.attempts += 1;
+          const s = ++seq;
+          const e = acct === account ? epoch : -1;
+          last = await settle(entry, acct, await transport!.receipt(acct, entry), s, e, via, offer);
+          resolveFirst(last);
+          if (last.kind !== 'none') break;
+          if (!entry.queuedReported) {
+            entry.queuedReported = true;
+            emit('iap_purchase_queued', { product_id: entry.productId, reason: last.reason });
+          }
+          await queue.save();
         }
-        // The purchase belongs to its stamp (D2), else the account it was delivered under, else the current one.
-        const acct = entry.account ?? account ?? null;
-        if (!acct) break;
-        entry.attempts += 1;
-        const s = ++seq;
-        const e = acct === account ? epoch : -1;
-        last = await settle(entry, acct, await transport!.receipt(acct, entry), s, e, via, offer);
-        resolveFirst(last);
-        if (last.kind !== 'none') break;
-        if (!entry.queuedReported) {
-          entry.queuedReported = true;
-          emit('iap_purchase_queued', { product_id: entry.productId, reason: last.reason });
-        }
-        await queue.save();
+      } catch (error) {
+        // A bug here must not strand purchase() or the flush: the entry stays queued.
+        logger.warn('[iap] submitting a purchase failed', error);
       }
       resolveFirst(last);
       return last;
@@ -494,7 +512,7 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
       writeCache();
       recompute();
     }
-    if (finished.ok) report(txn, account ?? null, txn.environment, undefined, via, offer);
+    if (finished.ok) report({ ...txn, type: products.get(txn.productId)!.type }, account ?? null, txn.environment, undefined, via, offer);
     return { status: 'purchased', productId: txn.productId, entitlements: state.entitlements, environment: txn.environment };
   }
 
@@ -725,7 +743,11 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
       const got = captured as Waited | null;
       if (!r.ok) return got && 'txn' in got ? got : { error: r.error };
       const txn = ours(r.value).find((t) => t.productId === productId);
-      if (txn) return { txn };
+      if (txn) {
+        // The waiter caught another transaction of this product (a renewal, an approval, a replay): it goes the listener's way.
+        if (got && 'txn' in got && got.txn && got.txn.key !== txn.key) void track(fromListener(got.txn));
+        return { txn };
+      }
       return await Promise.race([delivered, deps.sleep(SETTLE_MS).then((): Waited => ({ txn: null }))]);
     } finally {
       waiter = null;

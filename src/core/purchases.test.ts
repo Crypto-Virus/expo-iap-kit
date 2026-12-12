@@ -58,7 +58,10 @@ function storeProducts(os: 'ios' | 'android'): RawRow[] {
   return [sub('pro_weekly', 4.99, 'week'), sub('pro_yearly', 39.99, 'year'), price('pro_lifetime', 99.99), price('gems_100', 1.99)];
 }
 
-function setup(os: 'ios' | 'android', opts: { storage?: StoragePort; store?: FakeStore; server?: ReturnType<typeof createFakeRevenuRat>; now?: number } = {}) {
+function setup(
+  os: 'ios' | 'android',
+  opts: { storage?: StoragePort; store?: FakeStore; server?: ReturnType<typeof createFakeRevenuRat>; now?: number; products?: ProductConfig[] } = {}
+) {
   const store = opts.store ?? createFakeStore(os, storeProducts(os));
   const ctx = { hold: null as null | ((url: string) => boolean), release: Promise.resolve(), fail: null as null | ((url: string) => boolean) };
   const fetch: Fetch = async (url, init) => {
@@ -71,7 +74,7 @@ function setup(os: 'ios' | 'android', opts: { storage?: StoragePort; store?: Fak
   const events: { name: string; props: Record<string, unknown> }[] = [];
   const purchases: PurchaseEvent[] = [];
   const kit = createPurchases(
-    { apiKey: 'pk_test', baseUrl: 'https://revenurat.test', products: PRODUCTS, analytics: (name, props) => events.push({ name, props }) },
+    { apiKey: 'pk_test', baseUrl: 'https://revenurat.test', products: opts.products ?? PRODUCTS, analytics: (name, props) => events.push({ name, props }) },
     deps
   );
   kit.onPurchase((e) => purchases.push(e));
@@ -80,11 +83,11 @@ function setup(os: 'ios' | 'android', opts: { storage?: StoragePort; store?: Fak
 }
 
 /** The same phone launched again: same storage, store contents and server, new process. */
-function relaunch(prev: ReturnType<typeof setup>) {
+function relaunch(prev: ReturnType<typeof setup>, products?: ProductConfig[]) {
   const store = createFakeStore(prev.deps.os, prev.store.products);
   store.owned = prev.store.owned;
   store.unfinished = prev.store.unfinished;
-  return setup(prev.deps.os, { storage: prev.deps.storage, store, server: prev.server, now: prev.deps.clock.now });
+  return setup(prev.deps.os, { storage: prev.deps.storage, store, server: prev.server, now: prev.deps.clock.now, products });
 }
 
 /** Analytics never carry the account id, a token, a JWS or a transaction id. */
@@ -97,7 +100,7 @@ function expectCleanAnalytics(events: { props: Record<string, unknown> }[]) {
 }
 
 describe('conformance (contract §13)', () => {
-  test('1. RevenuRat down at purchase: queued, unfinished, provisional grant; relaunch records and finishes it once', async () => {
+  test('1. RevenuRat down at purchase: queued, unfinished, provisional grant; relaunch records and finishes it once, even after its product left the config', async () => {
     const t = setup('ios');
     t.store.onRequest = async (request) => {
       const row = purchaseFor('ios', request);
@@ -117,13 +120,16 @@ describe('conformance (contract §13)', () => {
 
     t.server.down = false;
     const before = t.receipts().length;
-    const next = relaunch(t);
+    // The next version stopped selling it (a promo SKU removed) while the purchase was still queued.
+    const next = relaunch(t, PRODUCTS.filter((p) => p.id !== 'pro_weekly'));
     await next.kit.setAccount(A);
     await next.kit.idle();
     expect(next.receipts().length - before).toBe(1);
     expect(next.store.finished).toHaveLength(1);
     expect(next.kit.getState()).toMatchObject({ status: 'active', source: 'revenurat' });
-    expect(next.purchases).toEqual([expect.objectContaining({ productId: 'pro_weekly', accountId: A, via: 'queue' })]);
+    expect(next.purchases).toEqual([expect.objectContaining({ productId: 'pro_weekly', productType: 'auto_renewable', accountId: A, via: 'queue' })]);
+    // The auto restore after the flush still ran.
+    expect(next.server.calls.at(-1)).toMatchObject({ method: 'GET', path: `/v1/subscribers/${A}` });
     expect([...t.events, ...next.events].filter((e) => e.name === 'iap_purchase_completed')).toHaveLength(1);
     expectCleanAnalytics([...t.events, ...next.events]);
   });
@@ -290,7 +296,7 @@ describe('conformance (contract §13)', () => {
     expectCleanAnalytics(t.events);
   });
 
-  test("8. offline launch: the cached grant holds until expiresAt + 3 days; another account's store purchase never grants", async () => {
+  test("8. offline launch: the cached grant holds until expiresAt + 3 days; another account's store purchase never grants; a live answer is never capped", async () => {
     const now = 1_800_000_000_000;
     const storage = memoryStorage();
     const pro = { active: true, expiresAt: new Date(now - DAY).toISOString(), productId: 'pro_weekly', store: 'app_store', environment: 'Production', willRenew: true, grace: false };
@@ -314,6 +320,72 @@ describe('conformance (contract §13)', () => {
     t.deps.foreground();
     await t.kit.idle();
     expect(t.kit.getState()).toMatchObject({ status: 'active', source: 'store', entitlements: { pro: { productId: 'pro_lifetime' } } });
+
+    // Apple billing grace (16 or 28 days): RevenuRat keeps `expires_at` at the lapsed period end and says active.
+    t.server.down = false;
+    const lapsed = new Date(t.deps.clock.now - 5 * DAY).toISOString();
+    const grace = { active: true, grace: true, expires_at: lapsed, product_id: 'pro_weekly', store: 'app_store', environment: 'Production', will_renew: true };
+    t.server.fetch = async () => new Response(JSON.stringify({ entitled: true, entitlements: { pro: grace } }));
+    t.deps.clock.now += 6 * 60 * 1000;
+    t.deps.foreground();
+    await t.kit.idle();
+    expect(t.kit.getState()).toMatchObject({ status: 'active', source: 'revenurat', entitlements: { pro: { active: true, grace: true, productId: 'pro_weekly' } } });
+  });
+});
+
+describe('money paths', () => {
+  test('expo-iap 4.x: an unfinished row without a JWS is neither sent nor finished; its Transaction.updates replay records it', async () => {
+    const t = setup('ios');
+    const row = appleTxn('pro_lifetime', { appAccountToken: A });
+    // OpenIAP apple 2.x (expo-iap 4.x) builds these rows with no JWS: `purchaseToken` is the transaction id.
+    t.store.unfinished = [{ ...row, purchaseToken: row.transactionId }];
+
+    await t.kit.setAccount(A);
+    await t.kit.idle();
+    expect(t.receipts()).toHaveLength(0);
+    expect(t.store.finished).toHaveLength(0);
+
+    t.store.emit(row);
+    await t.kit.idle();
+    expect(t.receipts().map((c) => c.body?.signed_transaction)).toEqual([row.purchaseToken]);
+    expect(t.store.finished).toHaveLength(1);
+    expect(t.kit.getState().status).toBe('active');
+  });
+
+  test('another transaction of the product caught while the sheet is open is recorded and finished too', async () => {
+    const t = setup('ios');
+    await t.kit.setAccount(A);
+    const replay = appleTxn('gems_100', { appAccountToken: A });
+    t.store.onRequest = async (request) => {
+      t.store.emit(replay); // an earlier, unfinished gems purchase replayed during the sheet
+      return [purchaseFor('ios', request)];
+    };
+
+    expect((await t.kit.purchase('gems_100')).status).toBe('purchased');
+    await t.kit.idle();
+    expect(t.receipts()).toHaveLength(2);
+    expect(t.store.finished.map((f) => f.row.transactionId)).toContain(replay.transactionId);
+    expect(t.purchases).toHaveLength(2);
+  });
+
+  test('Play: a 202 grants nothing; a queued purchase grants only until Google refunds it unacknowledged (3 days)', async () => {
+    const t = setup('android');
+    await t.kit.setAccount(A);
+
+    t.server.receiptReply = () => ({ status: 202, body: { status: 'pending' } });
+    expect(await t.kit.purchase('pro_lifetime')).toEqual({ status: 'pending', productId: 'pro_lifetime' });
+    expect(t.kit.getState().status).toBe('inactive');
+
+    // Today's RevenuRat answers a Google body this way: retryable, so it stays queued.
+    t.server.receiptReply = () => ({ status: 400, body: { error: 'transaction_id is required' } });
+    expect((await t.kit.purchase('pro_weekly')).status).toBe('queued');
+    expect(t.kit.getState().status).toBe('active');
+
+    t.deps.clock.now += 3 * DAY + 60_000;
+    t.deps.foreground();
+    await t.kit.idle();
+    expect(t.kit.getState().status).toBe('inactive');
+    expect(t.store.finished).toHaveLength(0);
   });
 });
 
@@ -426,14 +498,16 @@ describe('modes', () => {
     expect(touched).toEqual([]);
   });
 
-  test('security: non-UUID accounts and secret keys are refused; ids are lower-cased', async () => {
-    const deps = testDeps({ os: 'ios', store: createFakeStore('ios') });
+  test('security: non-UUID accounts and secret keys are refused; ids are lower-cased, in the state and the store stamp', async () => {
+    const store = createFakeStore('ios', storeProducts('ios'));
+    const deps = testDeps({ os: 'ios', store });
     expect(() => createPurchases({ apiKey: 'sk_live', baseUrl: 'https://revenurat.test', products: PRODUCTS }, deps)).toThrow();
     const kit = createPurchases({ apiKey: 'pk_test', baseUrl: 'https://revenurat.test', products: PRODUCTS }, deps);
     expect(() => kit.setAccount('player-42')).toThrow('invalid_account');
     await kit.setAccount(A.toUpperCase());
     expect(kit.getState().accountId).toBe(A);
-    expect(await kit.purchase('pro_weekly')).toMatchObject({ status: expect.any(String) });
+    await kit.purchase('pro_weekly');
+    expect((store.requests[0] as { request: { apple: RawRow } }).request.apple.appAccountToken).toBe(A);
     await kit.setAccount(null);
     expect(await kit.purchase('pro_weekly')).toMatchObject({ status: 'failed', error: 'no_account' });
   });

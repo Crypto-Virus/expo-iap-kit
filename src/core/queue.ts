@@ -18,6 +18,8 @@ export interface QueueEntry {
   raw: RawRow;
   /** RevenuRat answered for good; only the store's finish is left. */
   done?: 'recorded' | 'refused';
+  /** RevenuRat answered 202 (Google pending): no provisional grant. */
+  pending?: boolean;
   queuedReported?: boolean;
 }
 
@@ -40,11 +42,12 @@ export function createQueue(storage: StoragePort, storageKey: string, logger: Lo
     },
     get: (key: string) => entries.get(key),
     all: () => [...entries.values()],
-    /** Upserted by key: a second delivery keeps the first entry (and its account), with the newest store row. */
+    /** Upserted by key: a second delivery keeps the first entry (and its account), with the newest store row and proof. */
     put(entry: QueueEntry): QueueEntry {
       const existing = entries.get(entry.key);
       if (existing) {
         existing.raw = entry.raw;
+        existing.proof = entry.proof;
         existing.account ??= entry.account;
         return existing;
       }

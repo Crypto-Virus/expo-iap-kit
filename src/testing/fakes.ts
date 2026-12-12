@@ -47,7 +47,7 @@ export interface FakeStore extends StorePort {
   products: RawRow[];
   /** `getAvailablePurchases` (iOS currentEntitlements / Play queryPurchases). */
   owned: RawRow[];
-  /** iOS `Transaction.unfinished`. */
+  /** iOS `Transaction.unfinished`, as expo-iap 5.x returns it (with the JWS). 4.x rows carry none: `purchaseToken` is the transaction id. */
   unfinished: RawRow[];
   finished: { row: RawRow; consumable: boolean }[];
   requests: unknown[];
