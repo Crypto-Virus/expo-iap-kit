@@ -426,6 +426,17 @@ describe('store requests', () => {
     expect(await t.kit.purchase('pro_weekly')).toMatchObject({ status: 'purchased', productId: 'pro_weekly' });
   });
 
+  test('iOS: a consumable answered already-owned goes to the auto restore, one sheet; the held-pack path is Play only', async () => {
+    const t = setup('ios');
+    await t.kit.setAccount(A);
+    await t.kit.idle();
+    t.store.onRequest = async () => {
+      throw Object.assign(new Error('owned'), { code: 'already-owned' });
+    };
+    expect(await t.kit.purchase('gems_100')).toEqual({ status: 'owned_elsewhere', productId: 'gems_100' });
+    expect(t.store.requests).toHaveLength(1);
+  });
+
   test('products: intro offers read from 4.x (discountsIOS) and 5.x rows; unavailable ones fall back, unbuyable', async () => {
     const t = setup('ios');
     t.store.products = [
@@ -516,6 +527,40 @@ describe('Play through expo-iap 4.3.1 (openiap-google 2.2.1)', () => {
     await t.kit.idle();
     expect(tokens().at(-1)).toBe(later.purchaseToken);
     expect(t.play.owned).toEqual([]);
+  });
+
+  test("a consume counted on Play's empty answer for a failed query is consumed again once Play lists it (next foreground or a buy tap), never sent again", async () => {
+    const t = onExpoIap4();
+    await t.kit.setAccount(A);
+    await t.kit.idle();
+    const tokens = () => t.receipts().map((c) => c.body?.purchase_token);
+
+    // The consume and the check right after it both fail (no BillingClient): the check reads [].
+    t.play.consumeFails = 1;
+    t.play.queryFails = 1;
+    expect((await t.kit.purchase('gems_100')).status).toBe('purchased');
+    await t.kit.idle();
+    const first = t.play.consumeCalls[0];
+    expect(t.play.owned.map((p) => p.purchaseToken)).toEqual([first]);
+
+    // Play lists it again on the next foreground: consumed, not sent again.
+    t.deps.foreground();
+    await t.kit.idle();
+    expect(t.play.owned).toEqual([]);
+    expect(t.play.consumeCalls).toEqual([first, first]);
+    expect(tokens()).toEqual([first]);
+    expect(await queue(t)).toEqual([]);
+
+    // Same on a buy tap: ITEM_ALREADY_OWNED, the held pack is consumed (not sent), the sheet opens again.
+    t.play.consumeFails = 1;
+    t.play.queryFails = 1;
+    expect((await t.kit.purchase('gems_100')).status).toBe('purchased');
+    await t.kit.idle();
+    const second = t.play.consumeCalls.at(-1);
+    expect(t.play.owned.map((p) => p.purchaseToken)).toEqual([second]);
+    expect(await t.kit.purchase('gems_100')).toMatchObject({ status: 'purchased', productId: 'gems_100' });
+    expect(t.play.owned).toEqual([]);
+    expect(tokens()).toEqual([first, second, expect.any(String)]);
   });
 });
 

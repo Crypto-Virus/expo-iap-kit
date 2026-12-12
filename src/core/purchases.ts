@@ -91,6 +91,8 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   const settled = new Set<string>();
   /** Play consumes of a purchase that didn't take (rejected, or Play still lists it), this session. */
   const consumeTries = new Map<string, number>();
+  /** Play purchases whose consume counted this session, by key: Play listing one again means it didn't take. */
+  const consumed = new Map<string, QueueEntry>();
   let waiter: { productId: string; resolve(v: Waited): void } | null = null;
   const changeFns = new Set<(s: State) => void>();
   const purchaseFns = new Set<(e: PurchaseEvent) => void>();
@@ -391,9 +393,26 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     } else {
       queue.delete(entry.key);
       settled.add(entry.key);
+      // openiap-google 2.2.1 answers an empty list when Play didn't answer: kept so a later listing consumes it again.
+      if (consume) consumed.set(entry.key, entry);
     }
     await queue.save();
     recompute();
+  }
+
+  /**
+   * Play lists a purchase whose consume counted this session (its check read an empty list that was a failure):
+   * back in the queue as recorded, so the next flush consumes it again and never sends it again.
+   */
+  async function requeueConsumed(t: StoreTxn): Promise<boolean> {
+    const entry = consumed.get(t.key);
+    if (!entry) return false;
+    consumed.delete(t.key);
+    settled.delete(t.key);
+    consumeTries.set(t.key, (consumeTries.get(t.key) ?? 0) + 1);
+    queue.put({ ...entry, raw: t.raw, proof: t.proof, done: 'recorded' });
+    await queue.save();
+    return true;
   }
 
   async function settle(entry: QueueEntry, acct: string, ans: ServerAnswer, s: number, e: number, via: Via, offer: Offer): Promise<Attempt> {
@@ -763,7 +782,8 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   /**
    * Play refuses a consumable (ITEM_ALREADY_OWNED) while it holds an earlier pack of it: one this session never
    * saw (bought on another phone, delivered while the app was away) or one whose consume didn't take. That pack
-   * goes through the queue like any purchase (recorded, then consumed); `cleared` once Play no longer holds it.
+   * goes through the queue like any purchase (recorded, then consumed; one this session recorded is only consumed);
+   * `cleared` once Play no longer holds it. Android only.
    */
   async function deliverHeld(productId: string): Promise<'cleared' | 'held' | Exclude<Attempt, { kind: 'recorded' }>> {
     const rows = await storePurchases();
@@ -771,9 +791,9 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     for (const t of rows) {
       if (t.productId !== productId) continue;
       if (t.pending) return { kind: 'pending' };
+      if (!(await requeueConsumed(t))) await enqueue(t);
       // The player asked: consume again even if this session gave up on it.
       consumeTries.delete(t.key);
-      await enqueue(t);
       const a = await submit(t.key, 'queue').first;
       if (a.kind !== 'recorded' && a.kind !== 'waiting') return a;
       if (queue.get(t.key)) return 'held';
@@ -825,7 +845,9 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
         currency: known.product.currency,
       });
       let outcome = await requestAndWait(productId, built.request);
-      const heldPack = (o: Waited) => cfg.type === 'consumable' && 'error' in o && classifyStoreError(o.error).kind === 'already_owned';
+      // Play only: on iOS already-owned goes to the auto restore below, as for any product.
+      const heldPack = (o: Waited) =>
+        os === 'android' && cfg.type === 'consumable' && 'error' in o && classifyStoreError(o.error).kind === 'already_owned';
       if (heldPack(outcome)) {
         // Never owned_elsewhere for a consumable: deliver the pack Play holds, then ask once more.
         const held = await deliverHeld(productId);
@@ -912,7 +934,9 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     const txns = ours(r.value);
     if (os === 'android') storeRows = txns;
     for (const t of txns) {
-      if (t.pending || settled.has(t.key)) continue;
+      if (t.pending) continue;
+      if (await requeueConsumed(t)) continue;
+      if (settled.has(t.key)) continue;
       // Play: still unacknowledged (subscriptions, non-consumables) or unconsumed (consumables).
       if (os === 'android' && products.get(t.productId)!.type !== 'consumable' && t.raw.isAcknowledgedAndroid !== false) continue;
       if (device) await deviceSettle(t, 'listener');

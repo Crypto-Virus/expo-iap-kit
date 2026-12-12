@@ -5,13 +5,15 @@ import { playTxn } from './fakes';
 
 /**
  * The expo-iap 4.3.1 JS module on Android (openiap-google 2.2.1), for `createExpoIapPort(mod, 4)`, with the
- * two behaviours the kit has to survive:
+ * three behaviours the kit has to survive:
  * - `finishTransaction({isConsumable: true})` calls `consumePurchaseAndroid`, which resolves
  *   `{responseCode: 0}` whatever Play answered: openiap's `consumeAsync` resumes `false` on a failure and
  *   expo-iap never reads it. The next `consumeFails` consumes resolve and consume nothing.
  * - `requestPurchase` of a product Play still holds (an in-app product until it is consumed) rejects with
  *   ITEM_ALREADY_OWNED (`already-owned`), also sent to the error listener.
- * `getAvailablePurchases` is `queryPurchasesAsync`: every purchase Play holds.
+ * - `getAvailablePurchases` is `queryPurchasesAsync`: every purchase Play holds. openiap-google 2.2.1's queryPurchases
+ *   resolves an empty list instead of throwing when the BillingClient is null or Play answers an error code: the next
+ *   `queryFails` calls resolve `[]` whatever Play holds.
  */
 export interface FakeExpoIap4Android {
   module: Record<string, (...args: any[]) => any>;
@@ -19,6 +21,8 @@ export interface FakeExpoIap4Android {
   /** What Play holds: unconsumed in-app purchases and subscriptions. */
   owned: RawRow[];
   consumeFails: number;
+  /** The next `queryFails` `getAvailablePurchases` calls resolve `[]` (Play didn't answer). */
+  queryFails: number;
   /** Tokens passed to `consumePurchaseAndroid`, whether or not Play consumed them. */
   consumeCalls: string[];
   /** A purchase this app never heard of (another phone, a delivery while it was closed): held by Play, no listener. */
@@ -34,6 +38,7 @@ export function createFakeExpoIap4Android(products: RawRow[]): FakeExpoIap4Andro
     products,
     owned: [],
     consumeFails: 0,
+    queryFails: 0,
     consumeCalls: [],
     buyElsewhere(productId, extra = {}) {
       const row = playTxn(productId, { autoRenewingAndroid: false, ...extra });
@@ -73,7 +78,13 @@ export function createFakeExpoIap4Android(products: RawRow[]): FakeExpoIap4Andro
         fake.owned = fake.owned.map((p) => (p.purchaseToken === token ? { ...p, isAcknowledgedAndroid: true } : p));
         return { responseCode: 0, purchaseToken: token };
       },
-      getAvailablePurchases: async () => fake.owned.map((p) => ({ ...p })),
+      getAvailablePurchases: async () => {
+        if (fake.queryFails > 0) {
+          fake.queryFails -= 1;
+          return [];
+        }
+        return fake.owned.map((p) => ({ ...p }));
+      },
       purchaseUpdatedListener: (fn: (row: RawRow) => void) => listener(updated, fn),
       purchaseErrorListener: (fn: (error: unknown) => void) => listener(errors, fn),
     },
