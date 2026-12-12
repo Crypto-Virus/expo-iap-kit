@@ -1,0 +1,435 @@
+import { describe, expect, test } from 'bun:test';
+import { createExpoIapPort } from './expoIap';
+import type { Fetch, RawRow, StorePort } from './ports';
+import { memoryStorage } from './ports';
+import { createPurchases } from './purchases';
+import type { ProductConfig, PurchaseEvent, StoragePort } from './types';
+import {
+  appleTxn,
+  createFakeRevenuRat,
+  createFakeStore,
+  DAY,
+  playTxn,
+  purchaseFor,
+  testDeps,
+  type FakeStore,
+} from '../testing/fakes';
+
+/*
+ * The kit contract's conformance scenarios (§13) against a fake store and a
+ * fake RevenuRat, plus the money paths around them.
+ */
+
+const A = '11111111-1111-4111-8111-111111111111';
+const B = '22222222-2222-4222-8222-222222222222';
+
+const PRODUCTS: ProductConfig[] = [
+  { id: 'pro_weekly', type: 'auto_renewable', entitlements: ['pro'], fallbackPrice: { displayPrice: '$4.99', price: 4.99, currency: 'USD' } },
+  { id: 'pro_yearly', type: 'auto_renewable', entitlements: ['pro'] },
+  { id: 'pro_lifetime', type: 'non_consumable', entitlements: ['pro'] },
+  { id: 'gems_100', type: 'consumable' },
+];
+const CATALOG = {
+  pro_weekly: { type: 'auto_renewable', entitlement: 'pro' },
+  pro_yearly: { type: 'auto_renewable', entitlement: 'pro' },
+  pro_lifetime: { type: 'non_consumable', entitlement: 'pro' },
+  gems_100: { type: 'consumable' },
+} as const;
+
+function storeProducts(os: 'ios' | 'android'): RawRow[] {
+  const price = (id: string, amount: number) => ({ id, displayPrice: `$${amount}`, price: amount, currency: 'USD' });
+  if (os === 'ios') {
+    const sub = (id: string, amount: number, unit: string) => ({
+      ...price(id, amount),
+      subscriptionPeriodUnitIOS: unit,
+      subscriptionPeriodNumberIOS: '1',
+      subscriptionGroupIdIOS: 'group',
+      subscriptionOffers: [{ id: 'intro', type: 'introductory', paymentMode: 'free-trial', period: { unit: 'day', value: 3 }, periodCount: 1 }],
+    });
+    return [sub('pro_weekly', 4.99, 'week'), sub('pro_yearly', 39.99, 'year'), price('pro_lifetime', 99.99), price('gems_100', 1.99)];
+  }
+  const sub = (id: string, amount: number, unit: string) => ({
+    ...price(id, amount),
+    subscriptionOffers: [
+      { id: 'base', basePlanIdAndroid: 'base', offerTokenAndroid: `${id}-base-token`, paymentMode: 'pay-as-you-go', period: { unit, value: 1 } },
+      { id: 'trial', basePlanIdAndroid: 'base', offerTokenAndroid: `${id}-trial-token`, paymentMode: 'free-trial', period: { unit: 'day', value: 3 }, periodCount: 1 },
+    ],
+  });
+  return [sub('pro_weekly', 4.99, 'week'), sub('pro_yearly', 39.99, 'year'), price('pro_lifetime', 99.99), price('gems_100', 1.99)];
+}
+
+function setup(os: 'ios' | 'android', opts: { storage?: StoragePort; store?: FakeStore; server?: ReturnType<typeof createFakeRevenuRat>; now?: number } = {}) {
+  const store = opts.store ?? createFakeStore(os, storeProducts(os));
+  const ctx = { hold: null as null | ((url: string) => boolean), release: Promise.resolve() };
+  const fetch: Fetch = async (url, init) => {
+    if (ctx.hold?.(url)) await ctx.release;
+    return server.fetch(url, init);
+  };
+  const deps = testDeps({ os, store, fetch, storage: opts.storage, now: opts.now });
+  const server = opts.server ?? createFakeRevenuRat({ catalog: CATALOG, now: () => deps.clock.now });
+  const events: { name: string; props: Record<string, unknown> }[] = [];
+  const purchases: PurchaseEvent[] = [];
+  const kit = createPurchases(
+    { apiKey: 'pk_test', baseUrl: 'https://revenurat.test', products: PRODUCTS, analytics: (name, props) => events.push({ name, props }) },
+    deps
+  );
+  kit.onPurchase((e) => purchases.push(e));
+  const receipts = () => server.calls.filter((c) => c.path === '/v1/receipts');
+  return { kit, store, server, deps, events, purchases, receipts, ctx };
+}
+
+/** The same phone launched again: same storage, store contents and server, new process. */
+function relaunch(prev: ReturnType<typeof setup>) {
+  const store = createFakeStore(prev.deps.os, prev.store.products);
+  store.owned = prev.store.owned;
+  store.unfinished = prev.store.unfinished;
+  return setup(prev.deps.os, { storage: prev.deps.storage, store, server: prev.server, now: prev.deps.clock.now });
+}
+
+/** Analytics never carry the account id, a token, a JWS or a transaction id. */
+function expectCleanAnalytics(events: { props: Record<string, unknown> }[]) {
+  const text = JSON.stringify(events);
+  expect(text).not.toContain(A);
+  expect(text).not.toContain(B);
+  expect(text).not.toContain('jws.');
+  expect(text).not.toContain('play-token');
+}
+
+describe('conformance (contract §13)', () => {
+  test('1. RevenuRat down at purchase: queued, unfinished, provisional grant; relaunch records and finishes it once', async () => {
+    const t = setup('ios');
+    t.store.onRequest = async (request) => {
+      const row = purchaseFor('ios', request);
+      t.store.unfinished.push(row);
+      return [row];
+    };
+    await t.kit.setAccount(A);
+    t.server.down = true;
+
+    expect(await t.kit.purchase('pro_weekly')).toEqual({ status: 'queued', productId: 'pro_weekly' });
+    await t.kit.idle();
+    const request = t.store.requests[0] as { request: { apple: RawRow } };
+    expect(request.request.apple).toMatchObject({ appAccountToken: A, andDangerouslyFinishTransactionAutomatically: false });
+    expect(t.store.finished).toHaveLength(0);
+    expect(t.kit.getState()).toMatchObject({ status: 'active', entitlements: { pro: { active: true, productId: 'pro_weekly' } } });
+    expect(t.events.filter((e) => e.name === 'iap_purchase_queued')).toHaveLength(1);
+
+    t.server.down = false;
+    const before = t.receipts().length;
+    const next = relaunch(t);
+    await next.kit.setAccount(A);
+    await next.kit.idle();
+    expect(next.receipts().length - before).toBe(1);
+    expect(next.store.finished).toHaveLength(1);
+    expect(next.kit.getState()).toMatchObject({ status: 'active', source: 'revenurat' });
+    expect(next.purchases).toEqual([expect.objectContaining({ productId: 'pro_weekly', accountId: A, via: 'queue' })]);
+    expect([...t.events, ...next.events].filter((e) => e.name === 'iap_purchase_completed')).toHaveLength(1);
+    expectCleanAnalytics([...t.events, ...next.events]);
+  });
+
+  test('2. the promise and the listener deliver the same transaction: one POST, one finish, one onPurchase', async () => {
+    const t = setup('ios');
+    await t.kit.setAccount(A);
+    let row: RawRow = {};
+    t.store.onRequest = async (request) => {
+      row = purchaseFor('ios', request);
+      t.store.emit(row); // during the call
+      return [row]; // and on the promise
+    };
+    // and again while the POST is in flight
+    t.server.receiptReply = () => {
+      t.store.emit(row);
+      return undefined;
+    };
+
+    expect((await t.kit.purchase('pro_weekly')).status).toBe('purchased');
+    t.store.emit(row); // and once more after it was finished
+    await t.kit.idle();
+
+    expect(t.receipts()).toHaveLength(1);
+    expect(t.store.finished).toHaveLength(1);
+    expect(t.purchases).toHaveLength(1);
+  });
+
+  test('3. delivered before setAccount: nothing finished; then recorded under its stamp, not the current account', async () => {
+    const t = setup('ios');
+    const row = appleTxn('pro_lifetime', { appAccountToken: A });
+    t.store.unfinished.push(row);
+    t.store.emit(row);
+    await t.kit.idle();
+    expect(t.receipts()).toHaveLength(0);
+    expect(t.store.finished).toHaveLength(0);
+
+    await t.kit.setAccount(B);
+    await t.kit.idle();
+    expect(t.receipts().map((c) => c.body?.app_user_id)).toEqual([A]);
+    expect(t.store.finished).toHaveLength(1);
+    // B's state shows nothing of A's.
+    expect(t.kit.getState()).toMatchObject({ accountId: B, status: 'inactive', entitlements: {} });
+  });
+
+  test('4. Ask to Buy: pending, no grant, nothing sent; approval through the listener records it', async () => {
+    const t = setup('ios');
+    await t.kit.setAccount(A);
+    t.store.onRequest = async () => {
+      throw Object.assign(new Error('Ask to Buy'), { code: 'deferred-payment' });
+    };
+
+    expect(await t.kit.purchase('pro_yearly')).toEqual({ status: 'pending', productId: 'pro_yearly' });
+    expect(t.receipts()).toHaveLength(0);
+    expect(t.kit.getState().status).toBe('inactive');
+
+    t.store.emit(appleTxn('pro_yearly', { appAccountToken: A }));
+    await t.kit.idle();
+    expect(t.receipts()).toHaveLength(1);
+    expect(t.store.finished).toHaveLength(1);
+    expect(t.purchases).toEqual([expect.objectContaining({ productId: 'pro_yearly', via: 'listener' })]);
+    expect(t.kit.getState().status).toBe('active');
+  });
+
+  test('5a. Apple: lifetime kept unfinished on 503, consumable finished only after 200, 409 finished as owned_elsewhere', async () => {
+    const t = setup('ios');
+    await t.kit.setAccount(A);
+
+    t.server.receiptReply = () => ({ status: 503, body: { code: 'product_not_configured' } });
+    expect((await t.kit.purchase('pro_lifetime')).status).toBe('queued');
+    await t.kit.idle();
+    expect(t.store.finished).toHaveLength(0);
+
+    t.server.receiptReply = null;
+    t.deps.foreground();
+    await t.kit.idle();
+    expect(t.store.finished.map((f) => f.row.productId)).toEqual(['pro_lifetime']);
+
+    const gems = await t.kit.purchase('gems_100');
+    expect(gems).toMatchObject({ status: 'purchased', purchase: { product_id: 'gems_100' } });
+    expect(t.store.finished[1]).toMatchObject({ row: { productId: 'gems_100' }, consumable: true });
+
+    const taken = appleTxn('pro_yearly');
+    t.server.grant(taken, B);
+    t.store.onRequest = async () => [taken];
+    expect(await t.kit.purchase('pro_yearly')).toEqual({ status: 'owned_elsewhere', productId: 'pro_yearly' });
+    expect(t.store.finished[2].row.transactionId).toBe(taken.transactionId);
+    expect(t.events.find((e) => e.name === 'iap_purchase_refused')?.props).toEqual({ product_id: 'pro_yearly', code: 'owned_by_other_user' });
+    expectCleanAnalytics(t.events);
+  });
+
+  test('5b. Play: 409 left unacknowledged and dropped, consumable consumed after 200, subscription left to RevenuRat to acknowledge', async () => {
+    const t = setup('android');
+    await t.kit.setAccount(A);
+
+    const taken = playTxn('pro_lifetime');
+    t.server.grant(taken, B);
+    t.store.onRequest = async () => [taken];
+    expect((await t.kit.purchase('pro_lifetime')).status).toBe('owned_elsewhere');
+    t.deps.foreground();
+    await t.kit.idle();
+    expect(t.receipts()).toHaveLength(1); // dropped from the queue, never re-sent
+    expect(t.store.finished).toHaveLength(0); // Play refunds it after 3 days
+
+    t.store.onRequest = async (request) => [purchaseFor('android', request)];
+    expect((await t.kit.purchase('gems_100')).status).toBe('purchased');
+    expect((await t.kit.purchase('pro_weekly')).status).toBe('purchased');
+    expect(t.store.finished).toEqual([expect.objectContaining({ consumable: true, row: expect.objectContaining({ productId: 'gems_100' }) })]);
+  });
+
+  test("6. switch A → B: A's cache deleted, A's late answer ignored, nothing of A's shows for B", async () => {
+    const t = setup('ios');
+    await t.kit.setAccount(A);
+    expect((await t.kit.purchase('pro_lifetime')).status).toBe('purchased');
+    expect(JSON.parse((await t.deps.storage.getItem('expo-iap-kit.v1.cache'))!).accountId).toBe(A);
+
+    // A's refresh is still in flight when the account switches.
+    let release!: () => void;
+    t.ctx.release = new Promise((resolve) => (release = resolve));
+    t.ctx.hold = (url) => url.endsWith(A);
+    t.deps.clock.now += 6 * 60 * 1000;
+    t.deps.foreground();
+    await Promise.resolve();
+
+    await t.kit.setAccount(B);
+    release();
+    await t.kit.idle();
+
+    expect(t.kit.getState()).toMatchObject({ accountId: B, status: 'inactive', entitlements: {} });
+    expect(JSON.parse((await t.deps.storage.getItem('expo-iap-kit.v1.cache'))!).accountId).toBe(B);
+    expect(t.server.calls.some((c) => c.method === 'GET' && c.path.endsWith(A))).toBe(true);
+  });
+
+  test('7. auto restore finds owned_elsewhere; explicit restore transfers; a second move inside the cooldown reports its date', async () => {
+    const t = setup('ios');
+    const bought = appleTxn('pro_yearly', { appAccountToken: A });
+    t.server.grant(bought, A);
+    t.store.owned = [bought];
+
+    await t.kit.setAccount(B);
+    await t.kit.idle();
+    expect(t.kit.getState()).toMatchObject({ status: 'inactive', ownedElsewhere: ['pro_yearly'] });
+    // The store would change that plan and RevenuRat answer 409 after charging: no sheet.
+    expect(await t.kit.purchase('pro_weekly')).toEqual({ status: 'owned_elsewhere', productId: 'pro_weekly' });
+    expect(t.store.requests).toHaveLength(0);
+
+    const moved = await t.kit.restore({ mode: 'explicit' });
+    expect(moved).toMatchObject({ status: 'ok', items: [{ productId: 'pro_yearly', outcome: 'transferred' }] });
+    expect(t.kit.getState()).toMatchObject({ status: 'active', ownedElsewhere: [] });
+
+    await t.kit.setAccount(A);
+    await t.kit.idle();
+    t.deps.clock.now += 10 * DAY;
+    const again = await t.kit.restore({ mode: 'explicit' });
+    expect(again).toMatchObject({
+      status: 'ok',
+      items: [{ productId: 'pro_yearly', outcome: 'cooldown', cooldownUntil: new Date(t.deps.clock.now + 20 * DAY).toISOString() }],
+    });
+    expect(t.events.find((e) => e.name === 'iap_owned_elsewhere')?.props).toEqual({ product_ids: 'pro_yearly' });
+    expectCleanAnalytics(t.events);
+  });
+
+  test("8. offline launch: the cached grant holds until expiresAt + 3 days; another account's store purchase never grants", async () => {
+    const now = 1_800_000_000_000;
+    const storage = memoryStorage();
+    const pro = { active: true, expiresAt: new Date(now - DAY).toISOString(), productId: 'pro_weekly', store: 'app_store', environment: 'Production', willRenew: true, grace: false };
+    await storage.setItem('expo-iap-kit.v1.cache', JSON.stringify({ accountId: A, entitlements: { pro }, savedAt: now - 2 * DAY }));
+    const t = setup('ios', { storage, now });
+    t.server.down = true;
+    t.store.owned = [appleTxn('pro_lifetime', { appAccountToken: B })];
+
+    await t.kit.setAccount(A);
+    await t.kit.idle();
+    expect(t.kit.getState()).toMatchObject({ status: 'active', source: 'cache', entitlements: { pro: { active: true } } });
+
+    t.deps.clock.now += 2 * DAY + 1;
+    t.deps.foreground();
+    await t.kit.idle();
+    expect(t.kit.getState()).toMatchObject({ status: 'inactive', entitlements: { pro: { active: false } } });
+
+    // The store's own purchase stamped for this account does raise it while RevenuRat is away.
+    t.store.owned.push(appleTxn('pro_lifetime', { appAccountToken: A }));
+    t.deps.clock.now += 6 * 60 * 1000;
+    t.deps.foreground();
+    await t.kit.idle();
+    expect(t.kit.getState()).toMatchObject({ status: 'active', source: 'store', entitlements: { pro: { productId: 'pro_lifetime' } } });
+  });
+});
+
+describe('store requests', () => {
+  test('Play: stamped, trial offer first, the active plan replaced with proration; already-owned answered from restore', async () => {
+    const t = setup('android');
+    const weekly = playTxn('pro_weekly', { obfuscatedAccountIdAndroid: A, isAcknowledgedAndroid: true });
+    t.server.grant(weekly, A);
+    t.store.owned = [weekly];
+    await t.kit.setAccount(A);
+    await t.kit.idle();
+
+    await t.kit.purchase('pro_yearly');
+    const request = t.store.requests[0];
+    expect(request).toEqual({
+      type: 'subs',
+      request: {
+        google: {
+          skus: ['pro_yearly'],
+          obfuscatedAccountId: A,
+          subscriptionOffers: [{ sku: 'pro_yearly', offerToken: 'pro_yearly-trial-token' }],
+          purchaseToken: weekly.purchaseToken,
+          subscriptionProductReplacementParams: { oldProductId: 'pro_weekly', replacementMode: 'with-time-proration' },
+        },
+      },
+    });
+
+    // expo-iap 4 reads the plan change as a numeric update-level mode (its default -1 is rejected by Play).
+    const sent: unknown[] = [];
+    const v4 = createExpoIapPort({ requestPurchase: async (r: unknown) => void sent.push(r) }, 4);
+    const v5 = createExpoIapPort({ requestPurchase: async (r: unknown) => void sent.push(r) }, 5);
+    await v4.requestPurchase(request);
+    await v5.requestPurchase(request);
+    const { subscriptionProductReplacementParams: _, ...legacy } = (request as { request: { google: RawRow } }).request.google;
+    expect(sent).toEqual([{ type: 'subs', request: { google: { ...legacy, replacementMode: 1 } } }, request]);
+
+    t.store.onRequest = async () => {
+      throw Object.assign(new Error('owned'), { code: 'already-owned' });
+    };
+    expect(await t.kit.purchase('pro_weekly')).toMatchObject({ status: 'purchased', productId: 'pro_weekly' });
+  });
+
+  test('products: intro offers read from 4.x (discountsIOS) and 5.x rows; unavailable ones fall back, unbuyable', async () => {
+    const t = setup('ios');
+    t.store.products = [
+      { id: 'pro_weekly', displayPrice: '$4.99', price: 4.99, currency: 'USD', subscriptionPeriodUnitIOS: 'week', subscriptionPeriodNumberIOS: '1', subscriptionInfoIOS: { subscriptionGroupId: 'g', introductoryOffer: null }, discountsIOS: [{ type: 'introductory', paymentMode: 'free-trial', subscriptionPeriod: 'P1W', numberOfPeriods: 1 }] },
+      { id: 'pro_yearly', displayPrice: '$39.99', price: 39.99, currency: 'USD', subscriptionGroupIdIOS: 'g', subscriptionOffers: [{ type: 'introductory', paymentMode: 'pay-up-front', period: { unit: 'month', value: 1 }, periodCount: 3, displayPrice: '$9.99' }] },
+    ];
+    t.store.isEligibleForIntroOfferIOS = async () => false;
+    const result = await t.kit.getProducts();
+    expect(result.source).toBe('store');
+    expect(result.products).toEqual([
+      expect.objectContaining({ id: 'pro_weekly', period: 'P1W', introOffer: { kind: 'trial', period: 'P1W' }, introEligible: false, fromStore: true }),
+      expect.objectContaining({ id: 'pro_yearly', introOffer: { kind: 'discount', period: 'P3M', displayPrice: '$9.99' } }),
+    ]);
+
+    t.store.fetchProducts = async () => {
+      throw Object.assign(new Error('offline'), { code: 'network-error' });
+    };
+    const offline = await t.kit.getProducts();
+    expect(offline).toMatchObject({ source: 'fallback', error: 'store_unavailable', products: [{ id: 'pro_weekly', fromStore: false, introEligible: null }] });
+  });
+});
+
+describe('modes', () => {
+  test('device-only: finished at once; a negative lowers a cached grant only after the store answered a product fetch', async () => {
+    expect(() => createPurchases({ verification: 'none', products: PRODUCTS }, testDeps({ os: 'ios', store: null }))).toThrow();
+    const products = PRODUCTS.filter((p) => p.type !== 'consumable');
+    const store = createFakeStore('ios', storeProducts('ios'));
+    let posted = 0;
+    const deps = testDeps({ os: 'ios', store, fetch: async () => (posted++, new Response('{}')) });
+    const kit = createPurchases({ verification: 'none', products }, deps);
+    await kit.idle();
+
+    expect((await kit.purchase('pro_weekly')).status).toBe('purchased');
+    expect(store.finished).toHaveLength(1);
+    expect(kit.getState()).toMatchObject({ status: 'active', source: 'store' });
+
+    // Offline relaunch: StoreKit's stale copy shows nothing while products don't load.
+    const stale = createFakeStore('ios', storeProducts('ios'));
+    stale.fetchProducts = async () => {
+      throw Object.assign(new Error('offline'), { code: 'network-error' });
+    };
+    const again = createPurchases({ verification: 'none', products }, testDeps({ os: 'ios', store: stale, storage: deps.storage }));
+    await again.idle();
+    expect(again.getState()).toMatchObject({ status: 'active', entitlements: { pro: { active: true } } });
+
+    stale.fetchProducts = async (skus) => stale.products.filter((p) => skus.includes(String(p.id)));
+    const relaunched = createPurchases({ verification: 'none', products }, testDeps({ os: 'ios', store: stale, storage: deps.storage }));
+    await relaunched.idle();
+    expect(relaunched.getState().status).toBe('inactive');
+    expect(posted).toBe(0);
+  });
+
+  test('stub (enabled: false): never touches the store, still sells nothing, existing subscribers keep access from RevenuRat', async () => {
+    const touched: string[] = [];
+    const store = new Proxy({} as StorePort, { get: (_, name) => () => void touched.push(String(name)) });
+    const deps = testDeps({ os: 'ios', store });
+    const server = createFakeRevenuRat({ catalog: CATALOG, now: deps.now });
+    server.grant(appleTxn('pro_yearly'), A);
+    deps.fetch = server.fetch;
+    const kit = createPurchases({ apiKey: 'pk_test', baseUrl: 'https://revenurat.test', products: PRODUCTS, enabled: false }, deps);
+
+    await kit.setAccount(A);
+    await kit.idle();
+    expect(kit.getState()).toMatchObject({ status: 'active', source: 'revenurat' });
+    expect(await kit.purchase('pro_weekly')).toMatchObject({ status: 'failed', error: 'store_unavailable' });
+    expect(await kit.getProducts()).toMatchObject({ source: 'fallback', products: [{ id: 'pro_weekly', fromStore: false }] });
+    expect(await kit.manageSubscriptions()).toBe(false);
+    expect(touched).toEqual([]);
+  });
+
+  test('security: non-UUID accounts and secret keys are refused; ids are lower-cased', async () => {
+    const deps = testDeps({ os: 'ios', store: createFakeStore('ios') });
+    expect(() => createPurchases({ apiKey: 'sk_live', baseUrl: 'https://revenurat.test', products: PRODUCTS }, deps)).toThrow();
+    const kit = createPurchases({ apiKey: 'pk_test', baseUrl: 'https://revenurat.test', products: PRODUCTS }, deps);
+    expect(() => kit.setAccount('player-42')).toThrow('invalid_account');
+    await kit.setAccount(A.toUpperCase());
+    expect(kit.getState().accountId).toBe(A);
+    expect(await kit.purchase('pro_weekly')).toMatchObject({ status: expect.any(String) });
+    await kit.setAccount(null);
+    expect(await kit.purchase('pro_weekly')).toMatchObject({ status: 'failed', error: 'no_account' });
+  });
+});

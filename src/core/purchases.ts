@@ -735,7 +735,11 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   async function alreadyOwned(productId: string): Promise<PurchaseResult> {
     if (device) await deviceRefresh();
     else await runRestore('auto');
-    const owned = Object.values(state.entitlements).find((e) => e.active && e.productId === productId);
+    // Two products may share an entitlement, and RevenuRat names one product per entitlement.
+    const owned = ownedElsewhere.includes(productId)
+      ? undefined
+      : Object.values(state.entitlements).find((e) => e.active && e.productId === productId) ??
+        namesOf(productId).map((name) => state.entitlements[name]).find((e) => e?.active);
     return owned
       ? { status: 'purchased', productId, entitlements: state.entitlements, environment: owned.environment }
       : { status: 'owned_elsewhere', productId };
