@@ -30,6 +30,8 @@ const STALE_MS = 5 * 60 * 1000;
 const RETRY_MS = [600, 2_400, 6_000];
 /** expo-iap may hand a transaction only to the listener; Ask to Buy hands nothing. */
 const SETTLE_MS = 30_000;
+/** Play consumes of one purchase per session, one per flush; a buy tap of that product tries again. */
+const CONSUME_TRIES = 5;
 const REPORTED_CAP = 500;
 const MAX_PROOFS = 100;
 const KEYS = { cache: 'expo-iap-kit.v1.cache', queue: 'expo-iap-kit.v1.queue', reported: 'expo-iap-kit.v1.reported' };
@@ -87,6 +89,8 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   const inflight = new Map<string, { first: Promise<Attempt>; done: Promise<Attempt> }>();
   /** Recorded or refused and finished this session: a late duplicate delivery is ignored. */
   const settled = new Set<string>();
+  /** Play consumes of a purchase that didn't take (rejected, or Play still lists it), this session. */
+  const consumeTries = new Map<string, number>();
   let waiter: { productId: string; resolve(v: Waited): void } | null = null;
   const changeFns = new Set<(s: State) => void>();
   const purchaseFns = new Set<(e: PurchaseEvent) => void>();
@@ -362,13 +366,28 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
     recompute();
   }
 
+  /** Whether Play still lists this purchase (a consumable: not consumed); null when it didn't answer. Any product, configured or not. */
+  async function playHolds(key: string): Promise<boolean | null> {
+    const r = await call((s) => s.getAvailablePurchases());
+    return r.ok ? r.value.some((row) => readTxn(row, os)?.key === key) : null;
+  }
+
   /** Finish only after RevenuRat recorded or definitively refused it; delete the entry once that succeeded. */
   async function finishEntry(entry: QueueEntry): Promise<void> {
     // Play: RevenuRat acknowledges server-side; a refused purchase is left for Play to refund.
     const finish = entry.store === 'app_store' || (entry.done === 'recorded' && entry.type === 'consumable');
+    // RevenuRat never consumes, and a pack Play still holds can't be bought again. expo-iap 4.x resolves a
+    // consume that failed (openiap-google 2.2.1 drops consumeAsync's result): it counts once Play stops listing it.
+    const consume = finish && entry.store === 'play_store';
+    const tries = consumeTries.get(entry.key) ?? 0;
+    if (consume && tries >= CONSUME_TRIES) return;
     const r = finish ? await call((s) => s.finishTransaction(entry.raw, entry.type === 'consumable')) : null;
     if (r && !r.ok) {
       logger.warn('[iap] finishing a recorded purchase failed; retried on the next flush', r.error);
+      if (consume) consumeTries.set(entry.key, tries + 1);
+    } else if (consume && (await playHolds(entry.key)) !== false) {
+      logger.warn('[iap] Play still holds a consumed purchase; consumed again on the next flush');
+      consumeTries.set(entry.key, tries + 1);
     } else {
       queue.delete(entry.key);
       settled.add(entry.key);
@@ -741,6 +760,27 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
       : { status: 'owned_elsewhere', productId };
   }
 
+  /**
+   * Play refuses a consumable (ITEM_ALREADY_OWNED) while it holds an earlier pack of it: one this session never
+   * saw (bought on another phone, delivered while the app was away) or one whose consume didn't take. That pack
+   * goes through the queue like any purchase (recorded, then consumed); `cleared` once Play no longer holds it.
+   */
+  async function deliverHeld(productId: string): Promise<'cleared' | 'held' | Exclude<Attempt, { kind: 'recorded' }>> {
+    const rows = await storePurchases();
+    if (!rows) return 'held';
+    for (const t of rows) {
+      if (t.productId !== productId) continue;
+      if (t.pending) return { kind: 'pending' };
+      // The player asked: consume again even if this session gave up on it.
+      consumeTries.delete(t.key);
+      await enqueue(t);
+      const a = await submit(t.key, 'queue').first;
+      if (a.kind !== 'recorded' && a.kind !== 'waiting') return a;
+      if (queue.get(t.key)) return 'held';
+    }
+    return 'cleared';
+  }
+
   async function fromPurchase(txn: StoreTxn, offer: Offer): Promise<PurchaseResult> {
     if (device) return deviceSettle(txn, 'purchase', offer);
     if (settled.has(txn.key)) {
@@ -784,7 +824,21 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
         price: known.product.price,
         currency: known.product.currency,
       });
-      const outcome = await requestAndWait(productId, built.request);
+      let outcome = await requestAndWait(productId, built.request);
+      const heldPack = (o: Waited) => cfg.type === 'consumable' && 'error' in o && classifyStoreError(o.error).kind === 'already_owned';
+      if (heldPack(outcome)) {
+        // Never owned_elsewhere for a consumable: deliver the pack Play holds, then ask once more.
+        const held = await deliverHeld(productId);
+        if (held === 'held') return fail('store_unavailable', { storeCode: 'already-owned' });
+        if (held !== 'cleared') {
+          if (held.kind === 'pending') return pending();
+          if (held.kind === 'refused') return fail('server_refused', { code: held.code });
+          // The earlier pack was charged; RevenuRat hasn't answered yet and the queue keeps sending it.
+          return { status: 'queued', productId };
+        }
+        outcome = await requestAndWait(productId, built.request);
+        if (heldPack(outcome)) return fail('store_unavailable', { storeCode: 'already-owned' });
+      }
       if ('error' in outcome) {
         const c = classifyStoreError(outcome.error);
         if (c.kind === 'cancelled') {
@@ -853,7 +907,8 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
   /** The store is the queue's backup: wiped storage loses nothing. */
   async function feedBackup(): Promise<void> {
     const r = await call((s) => (os === 'ios' ? s.getUnfinishedIOS?.() ?? Promise.resolve([]) : s.getAvailablePurchases()));
-    if (!r.ok) return;
+    // The queue still goes out (a foreground relies on this flush).
+    if (!r.ok) return flush();
     const txns = ours(r.value);
     if (os === 'android') storeRows = txns;
     for (const t of txns) {
@@ -884,7 +939,10 @@ export function createPurchases(config: PurchasesConfig, deps: PurchasesDeps): H
           if (!purchasing && restoring === 0) await deviceRefresh();
           return;
         }
-        await flush();
+        // Play's own list too, as at launch: a pack bought on another phone or delivered while the app was away is
+        // recorded and consumed now, not after a cold launch. Not during a purchase: its sheet backgrounds the app.
+        if (os === 'android' && !purchasing) await feedBackup();
+        else await flush();
         const stale = deps.now() - lastAnswerAt > STALE_MS;
         if (account && !purchasing && restoring === 0 && (manageOpened || stale)) {
           manageOpened = false;

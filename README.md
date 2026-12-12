@@ -73,6 +73,16 @@ function Paywall() {
 Consumables are consumed (Play) or finished (iOS) only after RevenuRat answered 200: until then the store
 keeps redelivering them and the on-disk queue keeps resending them, so a crash never loses a charge.
 
+On Play a pack can't be bought again until it is consumed, and RevenuRat never consumes (it only acknowledges):
+- A consume counts only once Play stops listing the purchase (expo-iap 4.x resolves a consume that failed). Until
+  then the entry stays queued, recorded, and each flush consumes it again, up to 5 times a session.
+- Every Android foreground reads Play's own purchases, as the launch does: a pack bought on another phone or
+  delivered while the app was away is recorded and consumed then.
+- Buying a consumable Play still holds (`ITEM_ALREADY_OWNED`) never answers `owned_elsewhere`: the held pack is
+  recorded and consumed, then the sheet opens once more. If RevenuRat hasn't answered for the held pack the result
+  is `queued` (that earlier charge is on its way); if Play still holds it, `failed` with `store_unavailable` and
+  `storeCode: 'already-owned'` (try again). No new statuses.
+
 ## Modes
 
 - **RevenuRat** (default): needs `apiKey` (`pk_…`) and `baseUrl`. Requests have a 10 s timeout. Entitlements come
