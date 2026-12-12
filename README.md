@@ -1,107 +1,91 @@
 # expo-iap-kit
 
-In-app purchases for Expo apps on top of [expo-iap](https://github.com/hyochan/expo-iap) 4.x or 5.x,
-verified by **RevenuRat** (our own backend, not RevenueCat). It implements the kit contract
-(`docs/kit-contract.md` in the RevenuRat repo); where this README and the contract disagree, the contract wins.
-
-- Store and server failures come back as typed results; only programmer errors throw.
-- A charged purchase is never lost: it is queued on disk before it is sent and finished
-  only after RevenuRat recorded it (or refused it for good). With wiped storage the store's unfinished
-  transactions refill the queue at launch (on expo-iap 4.x through StoreKit's launch replay: its unfinished
-  list carries no JWS).
-- The core is headless: every impure thing is injected, so it runs in `bun test`.
+In-app purchases for Expo apps: [expo-iap](https://github.com/hyochan/expo-iap) on the device, **RevenuRat** (our own
+purchase backend, not RevenueCat) as the record. Behaviour is the
+[kit contract](https://github.com/Crypto-Virus/revenuerat/blob/main/docs/kit-contract.md), which wins over this README.
 
 ## Install
 
 ```bash
-npm install github:Crypto-Virus/expo-iap-kit#<sha>
-npx expo install expo-iap @react-native-async-storage/async-storage expo-constants
+npm install github:Crypto-Virus/expo-iap-kit#<commit>   # always pin a commit
+npx expo install expo-iap @react-native-async-storage/async-storage expo-constants   # expo-iap 4.x or 5.x, dev build
 ```
 
-Peers: `expo-iap >=4 <6`, `react`, `react-native`, AsyncStorage, `expo-constants`.
-
-## Use
+## Setup
 
 ```ts
-import { configure, getPurchases, usePurchaseState, useProducts } from 'expo-iap-kit';
+import { configure, getPurchases } from 'expo-iap-kit';
 
-// Once, at startup.
+// Once, at startup, before any screen uses the kit. A second call throws.
 configure({
-  apiKey: 'pk_…',                       // RevenuRat public key; secret keys are refused
+  apiKey: 'pk_…', // RevenuRat public key; an sk_ key throws
   baseUrl: 'https://…',
   products: [
     { id: 'pro_monthly', type: 'auto_renewable', fallbackPrice: { displayPrice: '$4.99', price: 4.99, currency: 'USD' } },
     { id: 'pro_lifetime', type: 'non_consumable' },
     { id: 'gems_100', type: 'consumable' },
   ],
-  analytics: (name, props) => track(name, props), // optional
+  analytics: (name, props) => track(name, props), // optional; the contract's iap_* events
 });
 
-// When you know who is signed in (a UUID; null on sign-out). The queue flushes and an auto restore runs.
+// The signed-in account's UUID (the id your server and RevenuRat know); null on sign-out.
 await getPurchases().setAccount(user.id);
 ```
 
+## Use
+
 ```tsx
+import { getPurchases, useProducts, usePurchaseState } from 'expo-iap-kit';
+
 function Paywall() {
-  const { status, entitlements, ownedElsewhere } = usePurchaseState();
-  const { products, loading, reload } = useProducts();
+  const { products, loading } = useProducts();       // also source, error, reload()
+  const { status, ownedElsewhere } = usePurchaseState();
 
   async function buy(id: string) {
     const r = await getPurchases().purchase(id);
     switch (r.status) {
       case 'purchased': return close();
-      case 'queued': return toast('Purchase received, confirming…'); // never "failed": the store charged
-      case 'pending': return toast('Waiting for approval');            // Ask to Buy / Play pending
-      case 'owned_elsewhere': return offerUseItHere();                  // restore({ mode: 'explicit' })
+      case 'queued': return toast('Purchase received, confirming…'); // charged, not yet confirmed
+      case 'pending': return toast('Waiting for approval');          // Ask to Buy, Play pending
+      case 'owned_elsewhere': return showUseItHere();                // another account owns it
       case 'cancelled': return;
-      case 'failed': return toast(r.error);                             // busy, no_account, store_unavailable, …
+      case 'failed': return showError(r.error);                       // busy, no_account, store_unavailable, …
     }
   }
 }
 ```
 
-| Call | Notes |
-|---|---|
-| `setAccount(id \| null)` | Lower-cases; throws `invalid_account` for a non-UUID. A switch drops the old account's cache and ignores its late answers. |
-| `getProducts()` | Never fails: `{ products, source: 'store' \| 'fallback' \| 'none', error? }`. `introEligible: null` means "couldn't tell". |
-| `purchase(id, { offerId? })` | One at a time. iOS sends the account as `appAccountToken`; Play as `obfuscatedAccountId`, picks the offer token (yours, else trial, else discount, else base plan) and replaces an active plan with proration. |
-| `restore({ mode })` | `auto` runs on its own; call `explicit` from a Restore button (it may ask for the Apple ID password once and transfers purchases owned by another account). |
-| `getState()` / `onChange(fn)` | `status: 'unknown' \| 'active' \| 'inactive'`, `entitlements`, `source`, `ownedElsewhere`, `sandbox`. |
-| `onPurchase(fn)` | Each transaction RevenuRat recorded, once, whatever delivered it (sheet, listener, queue). Never renewals. For UI only: value (gems) is credited by your server from RevenuRat's `purchase.completed` webhook, once per purchase id. `event.accountId` may not be the current account. |
-| `manageSubscriptions()` | Opens the store's subscription page; the next foreground refreshes. |
+- **State**: `status` is `unknown | active | inactive`; `entitlements[name].active` per entitlement. Outside React:
+  `getPurchases().getState()` and `onChange(fn)`.
+- **Restore**: the Restore button and "Use it here" (while `ownedElsewhere` is non-empty) call
+  `restore({ mode: 'explicit' })`. For an item with outcome `cooldown`, show its `cooldownUntil`.
+- **`onPurchase(fn)`**: each purchase RevenuRat recorded, once, however it arrived (sheet, Ask to Buy approval, relaunch). Never renewals.
+- **`manageSubscriptions()`** opens the store's subscription page.
 
-Consumables are consumed (Play) or finished (iOS) only after RevenuRat answered 200: until then the store
-keeps redelivering them and the on-disk queue keeps resending them, so a crash never loses a charge.
+## Rules
+
+- Call `setAccount` before selling: without it `purchase()` fails `no_account`. A non-UUID throws.
+- `queued` means the store charged and RevenuRat hasn't confirmed yet. Say so; never show it as a failure.
+- Call `restore({ mode: 'explicit' })` only from a tap: it may ask for the Apple ID password and moves purchases away from
+  another account. The kit runs `auto` restores itself.
+- Credit consumables on your server from RevenuRat's `purchase.completed` webhook, once per purchase id, then
+  `markDelivered` ([revenurat-backend-kit](https://github.com/Crypto-Virus/revenurat-backend-kit)). `onPurchase` is UI only.
+- If your server owns Pro, read Pro from it, not from `state.entitlements` (whose names are RevenuRat's: a product without
+  a RevenuRat `products` row grants `default`), and refresh it after a purchase, a restore and `onPurchase`.
+- The kit owns the expo-iap listener and finishes transactions. Never buy or finish through expo-iap yourself.
+- `introEligible: null` means "couldn't tell", not `false`. `willRenew` never gates access.
 
 ## Modes
 
-- **RevenuRat** (default): needs `apiKey` (`pk_…`) and `baseUrl`. Requests have a 10 s timeout. Entitlements come
-  from RevenuRat, cached per account and trusted offline until `expiresAt` + 3 days.
-- **Device-only** (`verification: 'none'`): no server. The store's own receipts decide; `entitlements` in each
-  product config names what it unlocks (default `['default']`). No consumables.
-- **Stub** (`enabled: false`, Expo Go, or no native module): never loads `expo-iap`. Products show fallback prices,
-  purchases fail with `store_unavailable`, and in RevenuRat mode existing subscribers keep access.
+- **RevenuRat** (default): `apiKey` and `baseUrl`.
+- **Device-only** (`verification: 'none'`): no server, no key, `setAccount` optional; the store decides. Give each product
+  `entitlements` (default `['default']`). No consumables: `configure` throws.
+- **Stub** (`enabled: false`, Expo Go, or no native module): never loads expo-iap. Fallback prices, purchases fail
+  `store_unavailable`, and in RevenuRat mode subscribers keep access. Same API, one code path.
 
 ## Headless and tests
 
-`expo-iap-kit/headless` exports `createPurchases(config, deps)` and `createExpoIapPort(mod, major)` with no React or
-React Native import. `expo-iap-kit/testing` has a fake store and a fake RevenuRat:
+`expo-iap-kit/headless` (`createPurchases(config, deps)`, no React or React Native) and `expo-iap-kit/testing`
+(`createFakeStore`, `createFakeRevenuRat`, `testDeps`) run the core in `bun test`.
 
-```ts
-import { createPurchases } from 'expo-iap-kit/headless';
-import { createFakeStore, createFakeRevenuRat, testDeps } from 'expo-iap-kit/testing';
-```
-
-```bash
-nice -n 10 bun --no-env-file test   # the contract's conformance scenarios
-npx tsc --noEmit
-```
-
-## Analytics
-
-`iap_products_loaded`, `iap_purchase_started`, `iap_purchase_cancelled`, `iap_purchase_pending`,
-`iap_purchase_completed`, `iap_purchase_queued`, `iap_purchase_refused`, `iap_purchase_failed`, `iap_restore`,
-`iap_owned_elsewhere`, `iap_entitlement_changed`. Props are flat and never carry the account id, a token, a JWS or a
-transaction id.
-
-Upgrading from 0.x: see [MIGRATION.md](MIGRATION.md).
+Upgrading from 0.x: [MIGRATION.md](MIGRATION.md).
