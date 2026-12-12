@@ -77,6 +77,8 @@ export function createFakeStore(os: 'ios' | 'android', products: RawRow[] = []):
     finishTransaction: async (row, consumable) => {
       fake.finished.push({ row, consumable });
       fake.unfinished = fake.unfinished.filter((u) => u.transactionId !== row.transactionId);
+      // A Play consume that worked: queryPurchases stops listing it.
+      if (os === 'android' && consumable) fake.owned = fake.owned.filter((o) => o.purchaseToken !== row.purchaseToken);
     },
     getAvailablePurchases: async () => fake.owned,
     getUnfinishedIOS: async () => fake.unfinished,

@@ -75,6 +75,27 @@ function Paywall() {
 - The kit owns the expo-iap listener and finishes transactions. Never buy or finish through expo-iap yourself.
 - `introEligible: null` means "couldn't tell", not `false`. `willRenew` never gates access.
 
+On Play a pack can't be bought again until it is consumed, and RevenuRat never consumes (it only acknowledges):
+- A consume counts only once Play's purchase list, read right after it, no longer shows the purchase (expo-iap 4.x
+  resolves a consume that failed); a read that fails counts as still listed. Until then the entry stays queued as
+  recorded (never sent again) and each flush consumes it again. After 5 consumes that didn't take this session it
+  waits for a buy tap of that product or the next launch.
+- expo-iap 4.3.1 (openiap-google 2.2.1) answers that read with an empty list when Play didn't answer, so a consume
+  counted on an empty list can be wrong: if Play lists that purchase again this session (an Android foreground or a
+  buy tap of that product), it goes back in the queue as recorded and is consumed again, not sent again. After a
+  relaunch it goes out once more like any pack Play still holds (`onPurchase` fires once per purchase; credit once
+  per purchase id).
+- Every Android foreground outside a purchase reads Play's own purchases, as the launch does: a pack bought on
+  another phone or delivered while the app was away is recorded and consumed then. The queue is flushed even when
+  Play doesn't answer.
+- On Android, buying a consumable Play still holds (`ITEM_ALREADY_OWNED`) never answers `owned_elsewhere`: the held
+  pack goes through the queue (recorded, then consumed; one this session already recorded is only consumed), then
+  the sheet opens once more. While that pack isn't through the result is `queued` if RevenuRat didn't answer for it
+  (that earlier charge is on its way), `pending` if it is pending (Play, or RevenuRat's 202), `failed` with
+  `server_refused` if RevenuRat refused it, and `failed` with `store_unavailable` and `storeCode: 'already-owned'`
+  if Play still holds it or didn't answer (try again). No new statuses. On iOS already-owned goes to the auto
+  restore as for any product (`purchased` if it now grants for this account, else `owned_elsewhere`).
+
 ## Modes
 
 - **RevenuRat** (default): `apiKey` and `baseUrl`.
