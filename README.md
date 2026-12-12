@@ -6,7 +6,9 @@ verified by **RevenuRat** (our own backend, not RevenueCat). It implements the k
 
 - Store and server failures come back as typed results; only programmer errors throw.
 - A charged purchase is never lost: it is queued on disk before it is sent and finished
-  only after RevenuRat recorded it (or refused it for good).
+  only after RevenuRat recorded it (or refused it for good). With wiped storage the store's unfinished
+  transactions refill the queue at launch (on expo-iap 4.x through StoreKit's launch replay: its unfinished
+  list carries no JWS).
 - The core is headless: every impure thing is injected, so it runs in `bun test`.
 
 ## Install
@@ -65,7 +67,7 @@ function Paywall() {
 | `purchase(id, { offerId? })` | One at a time. iOS sends the account as `appAccountToken`; Play as `obfuscatedAccountId`, picks the offer token (yours, else trial, else discount, else base plan) and replaces an active plan with proration. |
 | `restore({ mode })` | `auto` runs on its own; call `explicit` from a Restore button (it may ask for the Apple ID password once and transfers purchases owned by another account). |
 | `getState()` / `onChange(fn)` | `status: 'unknown' \| 'active' \| 'inactive'`, `entitlements`, `source`, `ownedElsewhere`, `sandbox`. |
-| `onPurchase(fn)` | Each transaction RevenuRat recorded, once, whatever delivered it (sheet, listener, queue). Never renewals. Grant consumables here. |
+| `onPurchase(fn)` | Each transaction RevenuRat recorded, once, whatever delivered it (sheet, listener, queue). Never renewals. For UI only: value (gems) is credited by your server from RevenuRat's `purchase.completed` webhook, once per purchase id. `event.accountId` may not be the current account. |
 | `manageSubscriptions()` | Opens the store's subscription page; the next foreground refreshes. |
 
 Consumables are consumed (Play) or finished (iOS) only after RevenuRat answered 200: until then the store
