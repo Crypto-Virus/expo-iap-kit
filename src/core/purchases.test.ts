@@ -60,9 +60,10 @@ function storeProducts(os: 'ios' | 'android'): RawRow[] {
 
 function setup(os: 'ios' | 'android', opts: { storage?: StoragePort; store?: FakeStore; server?: ReturnType<typeof createFakeRevenuRat>; now?: number } = {}) {
   const store = opts.store ?? createFakeStore(os, storeProducts(os));
-  const ctx = { hold: null as null | ((url: string) => boolean), release: Promise.resolve() };
+  const ctx = { hold: null as null | ((url: string) => boolean), release: Promise.resolve(), fail: null as null | ((url: string) => boolean) };
   const fetch: Fetch = async (url, init) => {
     if (ctx.hold?.(url)) await ctx.release;
+    if (ctx.fail?.(url)) return new Response('{"code":"unavailable"}', { status: 503 });
     return server.fetch(url, init);
   };
   const deps = testDeps({ os, store, fetch, storage: opts.storage, now: opts.now });
@@ -241,19 +242,23 @@ describe('conformance (contract §13)', () => {
 
     // A's refresh is still in flight when the account switches.
     let release!: () => void;
+    let started!: () => void;
+    const inFlight = new Promise<void>((resolve) => (started = resolve));
     t.ctx.release = new Promise((resolve) => (release = resolve));
-    t.ctx.hold = (url) => url.endsWith(A);
+    t.ctx.hold = (url) => url.endsWith(A) && (started(), true);
     t.deps.clock.now += 6 * 60 * 1000;
     t.deps.foreground();
-    await Promise.resolve();
+    await inFlight;
 
+    // RevenuRat doesn't answer for B, so A's late answer is the only one that could land.
+    t.ctx.fail = (url) => url.includes(B);
     await t.kit.setAccount(B);
     release();
     await t.kit.idle();
 
-    expect(t.kit.getState()).toMatchObject({ accountId: B, status: 'inactive', entitlements: {} });
-    expect(JSON.parse((await t.deps.storage.getItem('expo-iap-kit.v1.cache'))!).accountId).toBe(B);
     expect(t.server.calls.some((c) => c.method === 'GET' && c.path.endsWith(A))).toBe(true);
+    expect(t.kit.getState()).toMatchObject({ accountId: B, status: 'unknown', entitlements: {} });
+    expect(await t.deps.storage.getItem('expo-iap-kit.v1.cache')).toBeNull();
   });
 
   test('7. auto restore finds owned_elsewhere; explicit restore transfers; a second move inside the cooldown reports its date', async () => {
