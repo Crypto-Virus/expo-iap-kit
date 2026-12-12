@@ -1,94 +1,164 @@
-import { attempt } from './errors';
-import type { IapPort, LoggerPort } from './ports';
-import type { ProductsResult, RawProduct } from './types';
+import type { RawRow } from './ports';
+import { num, str } from './rows';
+import type { IntroOffer, Product, ProductConfig } from './types';
 
-export interface ProductsDeps {
-  iap: IapPort;
-  logger: LoggerPort;
-  productIds: string[];
-  productType: 'subs' | 'in-app';
-  /** One-time purchases, fetched as `in-app` beside `productIds`. */
-  nonConsumableIds?: string[];
-  fallbackProducts: RawProduct[];
-  /** Off by default: consumers that gate their CTA on `products.length` must not
-   *  be told the store answered when it did not. Read `source` instead. */
-  mergeFallbacks: boolean;
+/*
+ * Store products read structurally: expo-iap 4.x and 5.x both carry the
+ * standardized `subscriptionOffers`, and 4.x keeps the older iOS fields that
+ * StoreKit sometimes fills instead (its `introductoryOffer` intermittently comes
+ * back nil while the offer is live; expo-iap then recovers it only into
+ * `discountsIOS`).
+ */
+
+type Unit = 'day' | 'week' | 'month' | 'year';
+const ISO_UNIT: Record<Unit, string> = { day: 'D', week: 'W', month: 'M', year: 'Y' };
+const FROM_ISO: Record<string, Unit> = { D: 'day', W: 'week', M: 'month', Y: 'year' };
+
+function isoPeriod(unit: unknown, count: unknown): string | null {
+  const n = num(count);
+  if (typeof unit !== 'string' || !(unit in ISO_UNIT) || n === null || n <= 0 || !Number.isInteger(n)) return null;
+  return `P${n}${ISO_UNIT[unit as Unit]}`;
 }
 
-/** The result when the store did not answer. One place decides whether a
- *  fallback table counts as an answer, because three call sites ask. */
-export function fallbackResult(
-  fallbackProducts: RawProduct[],
-  error?: { code?: string; message?: string }
-): ProductsResult {
+/** `P1W` × 3 → `P3W`. */
+function multiply(iso: unknown, times: unknown): string | null {
+  const m = typeof iso === 'string' ? iso.match(/^P(\d+)([DWMY])$/) : null;
+  if (!m) return null;
+  return isoPeriod(FROM_ISO[m[2]], Number(m[1]) * (num(times) ?? 1));
+}
+
+type Offer = RawRow & { period?: { unit?: unknown; value?: unknown } | null };
+
+function offersOf(product: RawRow): Offer[] {
+  return Array.isArray(product.subscriptionOffers) ? (product.subscriptionOffers as Offer[]).filter(Boolean) : [];
+}
+
+/** Play lists a base plan as an offer of its own, whose id is the base plan id. */
+export function isBasePlan(offer: Offer): boolean {
+  return offer.id === offer.basePlanIdAndroid;
+}
+
+/** The offer's whole length (period × count); a base plan's billing period when `once`. */
+function offerPeriod(offer: Offer, once = false): string | null {
+  const value = num(offer.period?.value);
+  const times = once ? 1 : num(offer.periodCount) ?? num(offer.numberOfPeriodsIOS) ?? 1;
+  return value === null ? null : isoPeriod(offer.period?.unit, value * times);
+}
+
+function asIntro(paymentMode: unknown, period: string | null, displayPrice: unknown): IntroOffer | null {
+  if (!period) return null;
+  if (paymentMode === 'free-trial') return { kind: 'trial', period };
+  if (paymentMode === 'pay-as-you-go' || paymentMode === 'pay-up-front') {
+    const price = str(displayPrice);
+    return { kind: 'discount', period, ...(price && { displayPrice: price }) };
+  }
+  return null;
+}
+
+/** What a purchase may start with instead of the regular price: iOS introductory offers, every Play offer but the base plan. */
+function introOffers(product: RawRow, os: 'ios' | 'android'): Offer[] {
+  return offersOf(product).filter((o) => (os === 'android' ? !isBasePlan(o) : o.type === 'introductory'));
+}
+
+const isTrial = (o: Offer) => o.paymentMode === 'free-trial';
+const isDiscount = (o: Offer) => o.paymentMode === 'pay-as-you-go' || o.paymentMode === 'pay-up-front';
+
+export function introOfferOf(product: RawRow, os: 'ios' | 'android'): IntroOffer | null {
+  const offers = introOffers(product, os);
+  const best = offers.find(isTrial) ?? offers.find(isDiscount);
+  if (best) return asIntro(best.paymentMode, offerPeriod(best), best.displayPrice);
+  if (os === 'android') return null;
+
+  const info = (product.subscriptionInfoIOS as { introductoryOffer?: Offer | null } | null)?.introductoryOffer;
+  if (info) {
+    const intro = asIntro(info.paymentMode, offerPeriod(info), info.displayPrice);
+    if (intro) return intro;
+  }
+  const discounts = Array.isArray(product.discountsIOS) ? (product.discountsIOS as RawRow[]) : [];
+  const discount = discounts.find((d) => d?.type === 'introductory');
+  if (discount) {
+    const intro = asIntro(discount.paymentMode, multiply(discount.subscriptionPeriod, discount.numberOfPeriods), discount.localizedPrice ?? discount.price);
+    if (intro) return intro;
+  }
+  // Flat fields: the native layer already folds the period count into the number.
+  return asIntro(
+    product.introductoryPricePaymentModeIOS,
+    isoPeriod(product.introductoryPriceSubscriptionPeriodIOS, product.introductoryPriceNumberOfPeriodsIOS),
+    product.introductoryPriceIOS
+  );
+}
+
+function periodOf(product: RawRow, os: 'ios' | 'android'): string | undefined {
+  if (os === 'ios') {
+    const info = (product.subscriptionInfoIOS as { subscriptionPeriod?: { unit?: unknown; value?: unknown } } | null)?.subscriptionPeriod;
+    return isoPeriod(product.subscriptionPeriodUnitIOS, product.subscriptionPeriodNumberIOS) ?? isoPeriod(info?.unit, info?.value) ?? undefined;
+  }
+  const base = offersOf(product).find(isBasePlan);
+  if (!base) return undefined;
+  const phases = (base.pricingPhasesAndroid as { pricingPhaseList?: RawRow[] } | null)?.pricingPhaseList;
+  return offerPeriod(base, true) ?? str(phases?.[phases.length - 1]?.billingPeriod) ?? undefined;
+}
+
+export function subscriptionGroupOf(product: RawRow): string | null {
+  return str(product.subscriptionGroupIdIOS) ?? str((product.subscriptionInfoIOS as RawRow | null)?.subscriptionGroupId);
+}
+
+/** A store row as the contract's `Product`, or null when it can't be sold (no price; Play: a subscription without offers). */
+export function toProduct(
+  config: ProductConfig,
+  row: RawRow,
+  os: 'ios' | 'android',
+  groupEligible: (group: string | null) => boolean | null
+): Product | null {
+  const displayPrice = str(row.displayPrice);
+  const price = num(row.price);
+  if (!displayPrice || price === null) return null;
+  const subscription = config.type === 'auto_renewable';
+  if (subscription && os === 'android' && offersOf(row).length === 0) return null;
+  const intro = subscription ? introOfferOf(row, os) : null;
+  const period = subscription ? periodOf(row, os) : undefined;
   return {
-    products: [],
-    fallbackProducts,
-    source: fallbackProducts.length > 0 ? 'fallback' : 'none',
-    error,
+    id: config.id,
+    type: config.type,
+    title: str(row.displayName) ?? str(row.title) ?? config.id,
+    displayPrice,
+    price,
+    currency: str(row.currency) ?? '',
+    ...(period && { period }),
+    ...(intro && { introOffer: intro }),
+    // Play lists only the offers this account can still take.
+    introEligible: !subscription ? null : os === 'android' ? intro !== null : groupEligible(subscriptionGroupOf(row)),
+    fromStore: true,
   };
 }
 
-function idOf(product: RawProduct): string | null {
-  const id = product.id ?? product.productId;
-  return typeof id === 'string' && id.length > 0 ? id : null;
-}
-
-function merge(store: RawProduct[], fallback: RawProduct[]): RawProduct[] {
-  if (fallback.length === 0) return store;
-  const byId = new Map<string, RawProduct>();
-  for (const product of fallback) {
-    const id = idOf(product);
-    if (id !== null) byId.set(id, product);
-  }
-  for (const product of store) {
-    const id = idOf(product);
-    if (id === null) continue;
-    const base = byId.get(id);
-    byId.set(id, base ? { ...base, ...product } : product);
-  }
-  return Array.from(byId.values());
+export function fallbackProduct(config: ProductConfig): Product | null {
+  const f = config.fallbackPrice;
+  if (!f) return null;
+  return {
+    id: config.id,
+    type: config.type,
+    title: config.id,
+    displayPrice: f.displayPrice,
+    price: f.price,
+    currency: f.currency,
+    introEligible: null,
+    fromStore: false,
+  };
 }
 
 /**
- * Fetch products, never reject. A paywall with fallback prices still converts;
- * a blank one never does — so a store failure returns the fallback table and
- * says so in `source` rather than throwing at the screen.
+ * The Play offer a subscription purchase names: the one asked for, else the free
+ * trial, else the discount, else the base plan (handpiece).
  */
-export async function runFetchProducts(
-  deps: ProductsDeps
-): Promise<ProductsResult> {
-  // The store fetches one product type per call.
-  const queries = [
-    { skus: deps.productIds, type: deps.productType },
-    { skus: deps.nonConsumableIds ?? [], type: 'in-app' as const },
-  ].filter((query) => query.skus.length > 0);
-  if (queries.length === 0) return fallbackResult(deps.fallbackProducts);
-
-  const answers = await Promise.all(
-    queries.map((query) => attempt(() => deps.iap.fetchProducts(query)))
-  );
-  const products = answers.flatMap((answer) => (answer.ok ? answer.value : []));
-  const failure = answers.find((answer) => !answer.ok);
-  const error =
-    failure && !failure.ok
-      ? { code: failure.code, message: failure.message }
-      : undefined;
-  if (error) {
-    deps.logger.warn(
-      `[iap] product fetch failed: ${error.message ?? error.code ?? 'unknown'}`
-    );
-  }
-
-  if (products.length === 0) return fallbackResult(deps.fallbackProducts, error);
-
-  // A half-answered fetch still sells what did load, and reports the rest.
-  return {
-    products: deps.mergeFallbacks
-      ? merge(products, deps.fallbackProducts)
-      : products,
-    fallbackProducts: deps.fallbackProducts,
-    source: 'store',
-    ...(error && { error }),
-  };
+export function playOffer(row: RawRow, offerId?: string): { token: string; kind: 'trial' | 'discount' | 'base' } | null {
+  const offers = offersOf(row);
+  const intro = offers.filter((o) => !isBasePlan(o));
+  const pick =
+    offerId !== undefined
+      ? offers.find((o) => o.id === offerId)
+      : intro.find(isTrial) ?? intro.find(isDiscount) ?? offers.find(isBasePlan);
+  const token = pick ? str(pick.offerTokenAndroid) : null;
+  if (!pick || !token) return null;
+  return { token, kind: isBasePlan(pick) ? 'base' : isTrial(pick) ? 'trial' : 'discount' };
 }

@@ -1,30 +1,17 @@
-import type { StoreAnswer } from './types';
-
-/** expo-iap's `ErrorCode.UserCancelled` value, stable across 3.x and 4.x. */
-export const USER_CANCELLED = 'user-cancelled';
+import type { KitError } from './types';
 
 export type StoreErrorClass =
-  | 'cancelled'
-  | 'pending'
-  | 'already-owned'
-  | 'not-owned'
-  | 'unavailable'
-  | 'failed';
+  | { kind: 'cancelled' }
+  | { kind: 'pending' }
+  | { kind: 'already_owned' }
+  | { kind: 'failed'; error: KitError; storeCode?: string };
 
-export interface StoreErrorInfo {
-  class: StoreErrorClass;
-  code?: string;
-  message?: string;
-}
-
-/**
- * Codes that mean "the store could not answer right now". Treating any of these
- * as an authoritative negative is what revokes access from a subscriber who is
- * merely offline or on a flaky Play connection.
- */
-const UNAVAILABLE_CODES = new Set([
+/** "The store couldn't answer": Play drops its BillingClient on its own, StoreKit goes offline. */
+const UNAVAILABLE = new Set([
+  'activity-unavailable',
   'billing-unavailable',
   'connection-closed',
+  'feature-not-supported',
   'iap-not-available',
   'init-connection',
   'interrupted',
@@ -35,82 +22,45 @@ const UNAVAILABLE_CODES = new Set([
   'service-error',
   'service-timeout',
   'sync-error',
-  'activity-unavailable',
-  'feature-not-supported',
 ]);
 
-const PENDING_CODES = new Set(['deferred-payment', 'pending']);
+const UNAVAILABLE_PRODUCT = new Set(['item-unavailable', 'sku-not-found', 'sku-offer-mismatch', 'query-product']);
 
-/** True when the store rejected because it could not be reached, not because
- *  the request was wrong. Such a rejection invalidates the connection itself. */
-export function isUnavailableCode(code: string | undefined): boolean {
-  return code !== undefined && UNAVAILABLE_CODES.has(code);
-}
-
-export function extractCode(error: unknown): string | undefined {
-  if (typeof error === 'string') return error;
-  const code = (error as { code?: unknown } | null | undefined)?.code;
+function codeOf(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' && code.length > 0 ? code : undefined;
 }
 
-export function extractMessage(error: unknown): string | undefined {
+function messageOf(error: unknown): string {
   if (typeof error === 'string') return error;
-  if (error instanceof Error) return error.message;
-  const message = (error as { message?: unknown } | null | undefined)?.message;
-  return typeof message === 'string' && message.length > 0 ? message : undefined;
+  const message = (error as { message?: unknown } | null)?.message;
+  return typeof message === 'string' ? message : '';
 }
 
 /**
- * Sort a store rejection into the one bucket that decides what the user sees.
- * Code first; the message is only consulted for cancellation and for platforms
- * that reject with a bare string (expo-iap 4 throws `Unsupported platform: web`).
+ * Sort a store rejection into what the app must do with it. Codes are expo-iap's
+ * (OpenIAP) and identical in 4.x and 5.x; the message is read only where a
+ * platform rejects without a code.
  */
-export function classifyStoreError(error: unknown): StoreErrorInfo {
-  const code = extractCode(error);
-  const message = extractMessage(error);
-  const info = { code, message };
-
-  // `E_USER_CANCELLED` is the pre-OpenIAP spelling; still emitted by older
-  // native layers and by react-native-iap-compatible mocks.
-  if (code === USER_CANCELLED || code === 'E_USER_CANCELLED') {
-    return { class: 'cancelled', ...info };
+export function classifyStoreError(error: unknown): StoreErrorClass {
+  const code = codeOf(error);
+  const message = messageOf(error);
+  if (code === 'user-cancelled' || code === 'E_USER_CANCELLED') return { kind: 'cancelled' };
+  // hxh checked `deferred`, which expo-iap never sends.
+  if (code === 'deferred-payment' || code === 'pending') return { kind: 'pending' };
+  if (code === 'already-owned' || code === 'duplicate-purchase') return { kind: 'already_owned' };
+  if (code && UNAVAILABLE_PRODUCT.has(code)) return { kind: 'failed', error: 'product_unavailable', storeCode: code };
+  if (code && UNAVAILABLE.has(code)) return { kind: 'failed', error: 'store_unavailable', storeCode: code };
+  if (/not allowed/i.test(message)) return { kind: 'failed', error: 'purchase_not_allowed', storeCode: code };
+  if (!code && /cancel/i.test(message)) return { kind: 'cancelled' };
+  if (!code && /network|offline|connect|unsupported platform/i.test(message)) {
+    return { kind: 'failed', error: 'store_unavailable' };
   }
-  if (code && PENDING_CODES.has(code)) return { class: 'pending', ...info };
-  if (code === 'already-owned' || code === 'duplicate-purchase') {
-    return { class: 'already-owned', ...info };
-  }
-  if (code === 'item-not-owned') return { class: 'not-owned', ...info };
-  if (code && UNAVAILABLE_CODES.has(code)) {
-    return { class: 'unavailable', ...info };
-  }
-
-  if (message && /cancel/i.test(message)) return { class: 'cancelled', ...info };
-  if (message && /unsupported platform/i.test(message)) {
-    return { class: 'unavailable', ...info };
-  }
-  if (!code && message && /network|offline|connect/i.test(message)) {
-    return { class: 'unavailable', ...info };
-  }
-
-  return { class: 'failed', ...info };
+  return { kind: 'failed', error: 'unknown', storeCode: code };
 }
 
-/**
- * Run a store call and never throw. Everything downstream branches on
- * `answer.ok`, so an unreachable store can only ever leave state alone.
- */
-export async function attempt<T>(
-  call: () => Promise<T>
-): Promise<StoreAnswer<T>> {
-  try {
-    return { ok: true, value: await call() };
-  } catch (error) {
-    const info = classifyStoreError(error);
-    return {
-      ok: false,
-      reason: info.class === 'unavailable' ? 'unavailable' : 'unsupported',
-      code: info.code,
-      message: info.message,
-    };
-  }
+/** True when the connection itself should be rebuilt on the next call. */
+export function isUnavailable(error: unknown): boolean {
+  const c = classifyStoreError(error);
+  return c.kind === 'failed' && c.error === 'store_unavailable';
 }

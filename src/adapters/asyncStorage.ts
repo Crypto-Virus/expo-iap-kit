@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import type { StoragePort } from '../core/ports';
+import type { StoragePort } from '../core/types';
 
 export const asyncStoragePort: StoragePort = {
   getItem: (key) => AsyncStorage.getItem(key),

@@ -1,131 +1,163 @@
 /**
- * Headless types. Nothing here imports react, react-native, zustand, storage,
- * or expo-iap at runtime — the core is portable and unit-testable on its own.
+ * Public types of the kit (docs/kit-contract.md in the RevenuRat repo). Nothing
+ * here imports React, React Native or expo-iap.
  */
 
-export type EntitlementStatus = 'unknown' | 'entitled' | 'not-entitled';
+export type ProductType =
+  | 'auto_renewable'
+  | 'non_renewing'
+  | 'consumable'
+  | 'non_consumable';
 
-/** Where the current status came from. `unknown` + `none` is the pre-answer state. */
-export type EntitlementSource = 'none' | 'cache' | 'store' | 'purchase';
+export type StoreName = 'app_store' | 'play_store';
+
+export interface ProductConfig {
+  id: string;
+  type: ProductType;
+  /** Device-only mode and local grants (store fallback, queued purchases); RevenuRat owns the mapping otherwise. */
+  entitlements?: string[];
+  fallbackPrice?: { displayPrice: string; price: number; currency: string };
+}
+
+export type AnalyticsProps = Record<string, string | number | boolean | null>;
+export type AnalyticsSink = (name: string, props: AnalyticsProps) => void;
+
+export interface PurchasesConfig {
+  /** RevenuRat public key (`pk_…`). Required unless `verification: 'none'`. */
+  apiKey?: string;
+  /** RevenuRat base URL. Required unless `verification: 'none'`. */
+  baseUrl?: string;
+  verification?: 'revenurat' | 'none';
+  products: ProductConfig[];
+  storage?: StoragePort;
+  analytics?: AnalyticsSink;
+  enabled?: boolean;
+}
+
+export interface StoragePort {
+  getItem(key: string): Promise<string | null>;
+  setItem(key: string, value: string): Promise<void>;
+  removeItem(key: string): Promise<void>;
+}
+
+export interface IntroOffer {
+  kind: 'trial' | 'discount';
+  /** ISO 8601 duration of the whole offer (`P3D`, `P1M`). */
+  period: string;
+  displayPrice?: string;
+}
+
+export interface Product {
+  id: string;
+  type: ProductType;
+  title: string;
+  displayPrice: string;
+  price: number;
+  currency: string;
+  /** ISO 8601 billing period, subscriptions only. */
+  period?: string;
+  introOffer?: IntroOffer;
+  /** `null` = couldn't tell; never read it as `false`. */
+  introEligible: boolean | null;
+  fromStore: boolean;
+}
+
+export interface ProductsResult {
+  products: Product[];
+  source: 'store' | 'fallback' | 'none';
+  error?: string;
+}
 
 export interface Entitlement {
-  status: EntitlementStatus;
-  productId: string | null;
-  /** ms epoch, or null when the platform does not report one (Android). */
-  expiresAt: number | null;
-  /** Auto-renew preference. NEVER gates access — a cancelled subscription is
-   *  still paid for until it expires. */
+  active: boolean;
+  /** ISO time, or null (lifetime, or Play without a server answer). */
+  expiresAt: string | null;
+  productId: string;
+  store: StoreName | 'manual';
+  environment: 'Production' | 'Sandbox' | null;
+  /** Never gates access: a cancelled subscription is paid until it expires. */
   willRenew: boolean | null;
-  source: EntitlementSource;
+  grace: boolean;
+}
+
+export interface State {
+  accountId: string | null;
+  status: 'unknown' | 'active' | 'inactive';
+  entitlements: Record<string, Entitlement>;
+  source: 'none' | 'cache' | 'revenurat' | 'store';
   checkedAt: number | null;
+  /** Products another account owns; the app offers "Use it here" (explicit restore). */
+  ownedElsewhere: string[];
+  /** Every active entitlement is Sandbox. Reported, never acted on. */
+  sandbox: boolean;
 }
 
-/**
- * Every store call resolves to this instead of throwing, so "the store said no"
- * stays distinguishable from "the store could not answer". Collapsing the two
- * is what downgrades offline subscribers to Free.
- */
-export type StoreAnswer<T> =
-  | { ok: true; value: T }
-  | {
-      ok: false;
-      reason: 'unavailable' | 'unsupported';
-      code?: string;
-      message?: string;
-    };
+/** RevenuRat's one-time purchase record (`purchase` in the receipt answer). */
+export type OneTimePurchase = Record<string, unknown> & { id?: string; product_id?: string };
 
-/**
- * What a server needs to tie a store purchase to an account: the StoreKit-signed
- * JWS on iOS, the Play purchase token on Android. A bare transaction id proves
- * nothing — it is guessable, and anyone can send it.
- */
-export interface PurchaseProof {
-  platform: 'ios' | 'android';
-  productId: string | null;
-  transactionId: string | null;
-  /** iOS StoreKit JWS. */
-  signedTransaction: string | null;
-  /** Android Play purchase token. */
-  purchaseToken: string | null;
-}
+export type KitError =
+  | 'no_account'
+  | 'busy'
+  | 'product_unavailable'
+  | 'purchase_not_allowed'
+  | 'store_unavailable'
+  | 'server_unavailable'
+  | 'server_refused'
+  | 'unknown';
 
-export type PurchaseOutcome =
+export type PurchaseResult =
   | {
       status: 'purchased';
       productId: string;
-      purchase: RawPurchase;
-      /** Null when the transaction carries no token to prove it with. */
-      proof: PurchaseProof | null;
+      entitlements: Record<string, Entitlement>;
+      purchase?: OneTimePurchase;
+      environment: string | null;
     }
-  /** User dismissed the sheet. Not an error; never alert. */
+  /** The store charged; RevenuRat hasn't answered yet. Say "purchase received, confirming", never "failed". */
+  | { status: 'queued'; productId: string }
+  | { status: 'pending'; productId: string }
   | { status: 'cancelled'; productId: string }
-  /** Ask to Buy awaiting a parent, a deferred Play payment, or a transaction the
-   *  store routes to the purchase listener instead of the promise. Not a sale. */
-  | { status: 'pending'; productId: string; code?: string }
-  /** Already subscribed — entitlement is refreshed before this is returned. */
-  | { status: 'already-owned'; productId: string }
-  | { status: 'failed'; productId: string; code?: string; message: string };
+  | { status: 'owned_elsewhere'; productId: string }
+  | { status: 'failed'; productId: string; error: KitError; code?: string; storeCode?: string };
 
 export type RestoreOutcome =
-  | {
-      status: 'restored';
-      entitlement: Entitlement;
-      purchases: EntitlementRow[];
-      /** One per distinct token among `purchases`, for moving them to an account. */
-      proofs: PurchaseProof[];
-    }
-  /** The store answered and there is nothing to restore. */
-  | { status: 'nothing-to-restore' }
-  /** The store could not answer. Must never reach a paying user as "no purchase". */
-  | { status: 'store-unavailable'; code?: string; message?: string };
+  | 'claimed'
+  | 'refreshed'
+  | 'transferred'
+  | 'owned_elsewhere'
+  | 'cooldown'
+  | 'refused'
+  | 'invalid';
 
-export interface ProductsResult {
-  /** Raw store rows, unnormalised. Empty when the store could not answer. */
-  products: RawProduct[];
-  fallbackProducts: RawProduct[];
-  source: 'store' | 'fallback' | 'none';
-  error?: { code?: string; message?: string };
+export interface RestoreItem {
+  productId: string;
+  outcome: RestoreOutcome;
+  cooldownUntil?: string;
 }
 
-/*
- * Structural views over expo-iap rows. Read loosely rather than through
- * expo-iap's own generics: those change shape across 3.x/4.x, these fields do
- * not. A rename then breaks here, in one file, instead of in every consumer.
- */
+export type RestoreResult =
+  | { status: 'ok'; items: RestoreItem[]; entitlements: Record<string, Entitlement> }
+  | { status: 'failed'; error: KitError; code?: string };
 
-export interface RawProduct {
-  id?: string;
-  productId?: string;
-  [key: string]: unknown;
+export interface PurchaseEvent {
+  /** The account RevenuRat recorded it for (may differ from the current one); null in device-only mode without an account. */
+  accountId: string | null;
+  productId: string;
+  productType: ProductType;
+  store: StoreName;
+  environment: string | null;
+  purchase?: OneTimePurchase;
+  via: 'purchase' | 'listener' | 'queue';
 }
 
-export interface RawPurchase {
-  id?: string;
-  productId?: string;
-  transactionId?: string | null;
-  purchaseToken?: string | null;
-  expirationDateIOS?: number | null;
-  autoRenewingAndroid?: boolean | null;
-  isAutoRenewing?: boolean | null;
-  purchaseState?: string | null;
-  isSuspendedAndroid?: boolean | null;
-  transactionDate?: number | null;
-  [key: string]: unknown;
+export interface Purchases {
+  /** Throws `invalid_account` for a non-UUID. */
+  setAccount(accountId: string | null): Promise<void>;
+  getProducts(): Promise<ProductsResult>;
+  purchase(productId: string, opts?: { offerId?: string }): Promise<PurchaseResult>;
+  restore(opts: { mode: 'auto' | 'explicit' }): Promise<RestoreResult>;
+  getState(): State;
+  onChange(fn: (state: State) => void): () => void;
+  onPurchase(fn: (event: PurchaseEvent) => void): () => void;
+  manageSubscriptions(): Promise<boolean>;
 }
-
-export interface RawActiveSubscription {
-  productId?: string;
-  /** Present on `getActiveSubscriptions` rows in expo-iap 3.4.9 and 4.7.2. */
-  isActive?: boolean | null;
-  expirationDateIOS?: number | null;
-  autoRenewingAndroid?: boolean | null;
-  isAutoRenewing?: boolean | null;
-  purchaseState?: string | null;
-  isSuspendedAndroid?: boolean | null;
-  purchaseToken?: string | null;
-  transactionId?: string | null;
-  [key: string]: unknown;
-}
-
-/** Anything entitlement can be derived from. */
-export type EntitlementRow = RawPurchase | RawActiveSubscription;

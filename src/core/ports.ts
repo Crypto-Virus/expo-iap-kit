@@ -1,97 +1,60 @@
-import type {
-  RawActiveSubscription,
-  RawProduct,
-  RawPurchase,
-} from './types';
+import type { StoragePort } from './types';
 
-export type Unsubscribe = () => void;
+/** A store row as expo-iap 4.x/5.x hands it over, read structurally. */
+export type RawRow = Record<string, unknown>;
 
 /**
  * The store surface the core needs. `createExpoIapPort` binds it to expo-iap;
- * tests bind it to a fake. Optional members are the calls that do not exist in
- * every expo-iap version — the core feature-detects rather than assuming.
+ * tests bind it to a fake. Optional members are iOS-only calls.
  */
-export interface IapPort {
-  initConnection(): Promise<boolean>;
-  endConnection?(): Promise<unknown>;
-  fetchProducts(params: {
-    skus: string[];
-    type?: 'subs' | 'in-app';
-  }): Promise<RawProduct[]>;
-  requestPurchase(
-    params: unknown
-  ): Promise<RawPurchase | RawPurchase[] | null | void>;
-  finishTransaction(params: {
-    purchase: RawPurchase;
-    isConsumable?: boolean;
-  }): Promise<unknown>;
-  getAvailablePurchases(params?: unknown): Promise<RawPurchase[]>;
-  getActiveSubscriptions(skus?: string[]): Promise<RawActiveSubscription[]>;
-  /** iOS `syncIOS()` under the hood; resolves void. Its absence is not a failure. */
-  restorePurchases?(): Promise<unknown>;
+export interface StorePort {
+  initConnection(): Promise<unknown>;
+  fetchProducts(skus: string[], type: 'subs' | 'in-app'): Promise<RawRow[]>;
+  /** The expo-iap `{type, request}` object the core built. Resolves the rows it settled (often none). */
+  requestPurchase(request: unknown): Promise<RawRow[]>;
+  /** Apple `finish()`; Play consume (`consumable`) or acknowledge. */
+  finishTransaction(purchase: RawRow, consumable: boolean): Promise<unknown>;
+  /** iOS `Transaction.currentEntitlements`; Play `queryPurchasesAsync` (subs + in-app). */
+  getAvailablePurchases(): Promise<RawRow[]>;
+  /** iOS `Transaction.unfinished`. */
+  getUnfinishedIOS?(): Promise<RawRow[]>;
+  /** iOS `AppStore.sync()` (may ask for the Apple ID password). */
+  syncIOS?(): Promise<unknown>;
   isEligibleForIntroOfferIOS?(groupId: string): Promise<boolean>;
-  purchaseUpdatedListener(
-    listener: (purchase: RawPurchase) => void
-  ): { remove: () => void };
-  purchaseErrorListener(listener: (error: unknown) => void): {
-    remove: () => void;
+  showManageSubscriptionsIOS?(): Promise<unknown>;
+  onPurchaseUpdated(fn: (row: RawRow) => void): () => void;
+  onPurchaseError(fn: (error: unknown) => void): () => void;
+}
+
+/** `fetch` as the kit calls it (Hermes and Bun both provide it). */
+export type Fetch = (url: string, init: RequestInit) => Promise<Response>;
+
+export interface Logger {
+  warn(message: string, error?: unknown): void;
+}
+
+/** Everything impure the core uses. The RN entry fills it; tests pass fakes. */
+export interface PurchasesDeps {
+  /** `null` selects the stub (kill switch, Expo Go, no native module). */
+  store: StorePort | null;
+  os: 'ios' | 'android';
+  storage: StoragePort;
+  fetch: Fetch;
+  now(): number;
+  sleep(ms: number): Promise<void>;
+  /** Called on every background → active transition. */
+  onForeground(fn: () => void): void;
+  openUrl(url: string): Promise<boolean>;
+  /** Android application id, for Play's subscription page. */
+  packageName: string | null;
+  logger: Logger;
+}
+
+export function memoryStorage(): StoragePort {
+  const data = new Map<string, string>();
+  return {
+    getItem: async (key) => data.get(key) ?? null,
+    setItem: async (key, value) => void data.set(key, value),
+    removeItem: async (key) => void data.delete(key),
   };
 }
-
-export interface StoragePort {
-  getItem(key: string): Promise<string | null>;
-  setItem(key: string, value: string): Promise<void>;
-  removeItem(key: string): Promise<void>;
-}
-
-export interface ClockPort {
-  now(): number;
-}
-
-export interface PlatformPort {
-  os: 'ios' | 'android' | 'other';
-}
-
-export interface LoggerPort {
-  warn(message: string, error?: unknown): void;
-  error(message: string, error?: unknown): void;
-}
-
-export const systemClock: ClockPort = {
-  now: () => Date.now(),
-};
-
-export const silentLogger: LoggerPort = {
-  warn: () => {},
-  error: () => {},
-};
-
-export const consoleLogger: LoggerPort = {
-  warn: (message, error) => console.warn(message, error),
-  error: (message, error) => console.error(message, error),
-};
-
-/** Thrown by `nullIapPort` so `classifyStoreError` reports `unavailable`. */
-export class StoreUnavailableError extends Error {
-  readonly code = 'iap-not-available';
-  constructor(message = 'In-app purchases are not available.') {
-    super(message);
-    this.name = 'StoreUnavailableError';
-  }
-}
-
-/**
- * The store when there is no store: Expo Go, a simulator without StoreKit, or a
- * build with purchases switched off. Every call reports "could not answer", so
- * the core holds `unknown` rather than writing down a negative entitlement.
- */
-export const nullIapPort: IapPort = {
-  initConnection: () => Promise.reject(new StoreUnavailableError()),
-  fetchProducts: () => Promise.reject(new StoreUnavailableError()),
-  requestPurchase: () => Promise.reject(new StoreUnavailableError()),
-  finishTransaction: () => Promise.reject(new StoreUnavailableError()),
-  getAvailablePurchases: () => Promise.reject(new StoreUnavailableError()),
-  getActiveSubscriptions: () => Promise.reject(new StoreUnavailableError()),
-  purchaseUpdatedListener: () => ({ remove: () => {} }),
-  purchaseErrorListener: () => ({ remove: () => {} }),
-};
